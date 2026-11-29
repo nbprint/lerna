@@ -161,6 +161,7 @@ emsdk
 ROADMAP.md
 AGENTS.md
 CHANGES.md
+HUMANS.md
 /hydra/
 .github/hooks/sdlc.json
 .superpowers
