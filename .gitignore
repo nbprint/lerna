@@ -160,7 +160,11 @@ emsdk
 # AI
 ROADMAP.md
 AGENTS.md
+<<<<<<< before updating
 CHANGES.md
 /hydra/
+=======
+HUMANS.md
+>>>>>>> after updating
 .github/hooks/sdlc.json
 .superpowers
