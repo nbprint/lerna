@@ -39,27 +39,25 @@ jobs:
             os: macos-26
           - name: windows-2025
             os: windows-2025
-<<<<<<< before updating
-            python: "3.11"
-            target: native
-          - name: pyodide
-            dist_path: dist/pyodide
-            os: ubuntu-24.04
-            python: "3.14"
-            target: pyodide
-=======
         python:
           - version: "3.11"
-            cibuildwheel: "cp311"
+            cibuildwheel: "cp310"
             primary: true
         include:
           - target: native
             dist_path: dist
-
+          - platform:
+              name: pyodide
+              os: ubuntu-24.04
+            python:
+              version: "3.14"
+              cibuildwheel: "cp314"
+              primary: false
+            target: pyodide
+            dist_path: dist/pyodide
 
     env:
       CIBW_BUILD: "${{ matrix.python.cibuildwheel }}-*"
->>>>>>> after updating
 
     steps:
       - name: Checkout
