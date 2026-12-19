@@ -234,8 +234,6 @@ UNCONTROLLED_EXECUTION_TARGETS = frozenset(
         "os.system",
         "os.unsetenv",
         "pty.spawn",
-        "runpy.run_module",
-        "runpy.run_path",
         "subprocess.Popen",
         "subprocess.call",
         "subprocess.check_call",
@@ -321,6 +319,32 @@ UNCONTROLLED_EXECUTION_TARGETS = frozenset(
         "annotationlib.get_annotations",
         "optparse.Values.read_file",
         "optparse.Values.read_module",
+        # Process launchers outside os/subprocess that run a config-supplied argv
+        # or shell command. Include friendly and canonical spellings.
+        "_posixsubprocess.fork_exec",
+        "_winapi.CreateProcess",
+        "asyncio.create_subprocess_exec",
+        "asyncio.create_subprocess_shell",
+        "asyncio.subprocess.create_subprocess_exec",
+        "asyncio.subprocess.create_subprocess_shell",
+        "asyncio.base_events.BaseEventLoop.subprocess_exec",
+        "asyncio.base_events.BaseEventLoop.subprocess_shell",
+        "distutils.spawn.spawn",
+        "setuptools._distutils.spawn.spawn",
+        "multiprocessing.util.spawnv_passfds",
+        "uuid._get_command_stdout",
+        # Import machinery that executes a module selected by config, alongside
+        # builtins.__import__ and the loader entries above.
+        "importlib.__import__",
+        "importlib._bootstrap.__import__",
+        "importlib._bootstrap._exec",
+        "importlib._bootstrap._load",
+        "_frozen_importlib.__import__",
+        "_frozen_importlib._exec",
+        "_frozen_importlib._load",
+        # .pth processing executes "import" lines from a config-selected file.
+        "site.addpackage",
+        "site.addsitedir",
     }
     | CALLBACK_DISPATCH_TARGETS
     | CALLABLE_WRAPPER_TARGETS
@@ -362,6 +386,11 @@ UNCONTROLLED_EXECUTION_TARGET_PREFIXES = (
     # families; no legitimate instantiate() use.
     "pdb.",
     "bdb.",
+    # runpy runs modules, files, and (via _run_code) config-supplied source.
+    "runpy.",
+    # Browser controllers take an argv from their constructor and start it with
+    # subprocess.Popen in open() (GenericBrowser(name=[...]).open(url)).
+    "webbrowser.",
 )
 
 # Exact legitimate constructors within otherwise denied module families. Exact

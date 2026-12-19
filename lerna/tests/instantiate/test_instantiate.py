@@ -1529,6 +1529,41 @@ def test_blacklisted_target_fails(instantiate_func: Any, target: str) -> None:
     assert chained is None
 
 
+def _bytes(value: str) -> dict[str, Any]:
+    return {"_target_": "builtins.bytes", "_args_": [value, "utf-8"]}
+
+
+@mark.parametrize(
+    "cfg",
+    [
+        param(
+            {
+                "_target_": "webbrowser.GenericBrowser.open",
+                "_args_": [{"_target_": "webbrowser.GenericBrowser", "name": ["true"]}, "about:blank"],
+            },
+            id="webbrowser",
+        ),
+        param({"_target_": "setuptools._distutils.spawn.spawn", "_args_": [["true"]]}, id="setuptools-distutils-spawn"),
+        param({"_target_": "distutils.spawn.spawn", "_args_": [["true"]]}, id="distutils-spawn"),
+        param({"_target_": "uuid._get_command_stdout", "_args_": ["true"]}, id="uuid-command"),
+        param(
+            {"_target_": "multiprocessing.util.spawnv_passfds", "_args_": [_bytes("/usr/bin/true"), [_bytes("true")], []]},
+            id="multiprocessing-spawnv",
+        ),
+        param(
+            {"_target_": "asyncio.run", "_args_": [{"_target_": "asyncio.create_subprocess_shell", "_args_": ["true"]}]},
+            id="asyncio-subprocess",
+        ),
+        param({"_target_": "runpy._run_code", "_convert_": "all", "_args_": ["pass", {}]}, id="runpy-run-code"),
+        param({"_target_": "importlib.__import__", "_args_": ["this"]}, id="importlib-import"),
+        param({"_target_": "site.addpackage", "_args_": [".", "missing.pth", None]}, id="site-pth"),
+    ],
+)
+def test_process_and_import_launchers_are_blacklisted(instantiate_func: Any, cfg: dict[str, Any]) -> None:
+    with raises(InstantiationException, match="blacklisted"):
+        instantiate_func(OmegaConf.create(cfg))
+
+
 def test_execution_whitelist_can_explicitly_allow_blacklisted_targets(instantiate_func: Any) -> None:
     cfg = {"_target_": "_sitebuiltins.Quitter", "_args_": ["probe", None]}
     result = instantiate_func(cfg, _execution_whitelist_="_sitebuiltins.Quitter")
