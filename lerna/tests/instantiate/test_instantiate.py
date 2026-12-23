@@ -1,4 +1,5 @@
 # Copyright (c) Facebook, Inc. and its affiliates. All Rights Reserved
+import asyncio
 import copy
 import pickle
 import re
@@ -1527,6 +1528,13 @@ def test_blacklisted_target_fails(instantiate_func: Any, target: str) -> None:
     assert hasattr(err, "__cause__")
     chained = err.__cause__
     assert chained is None
+
+
+def test_asyncio_requires_execution_whitelist(instantiate_func: Any) -> None:
+    cfg = {"_target_": "asyncio.Queue"}
+    with raises(InstantiationException, match="blacklisted"):
+        instantiate_func(cfg)
+    assert isinstance(instantiate_func(cfg, _execution_whitelist_="asyncio.Queue"), asyncio.Queue)
 
 
 def _bytes(value: str) -> dict[str, Any]:

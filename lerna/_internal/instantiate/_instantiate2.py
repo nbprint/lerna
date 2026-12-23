@@ -469,7 +469,7 @@ def instantiate(
     policy = (
         None
         if execution_whitelist is UNSAFE_DISABLE_EXECUTION_CHECKS
-        else _validated_execution_policy("fa0685443eade4e06dc06a305e468b967aeda38ee21eb91e9efc26c6750dd836")
+        else _validated_execution_policy("0e526d9c07321053ffb8f13212a9c7c428a12ba72894c5fcce58417ed4ee7c1d")
     )
     with _execution_policy_context(policy):
         return _instantiate_impl(config, args, kwargs, execution_whitelist)
