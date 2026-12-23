@@ -1,31 +1,93 @@
-// Copyright (c) Facebook, Inc. and its affiliates. All Rights Reserved
+// Copyright (c) Lerna Contributors. All Rights Reserved
 //! OmegaConf Python bindings
 //!
-//! This module provides Python bindings for the Rust OmegaConf implementation.
+//! `DictConfig` and `ListConfig` are views: each holds the config tree it belongs to
+//! and the node it shows, so that `cfg.a.b = 1` changes `cfg`.
 
 mod context;
 mod dictconfig;
 mod listconfig;
 mod omegaconf;
 
-pub use context::{PyFlagOverride, PyOpenDict, PyReadWrite};
+pub use context::PyFlagOverride;
 pub use dictconfig::PyDictConfig;
 pub use listconfig::PyListConfig;
 pub use omegaconf::{PyConfigValue, PyOmegaConf};
 
 use pyo3::create_exception;
+use pyo3::exceptions::{PyException, PyIndexError, PyKeyError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
+use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
 
-// Create MissingMandatoryValue exception
+use lerna::config::{ConfigDict, ConfigValue};
+use lerna::omegaconf::{Config, ErrorKind, NodeId, OmegaConfError, Resolved};
+
+use crate::config::config_value_to_py;
+
+create_exception!(omegaconf, OmegaConfBaseException, PyException);
+create_exception!(omegaconf, MissingMandatoryValue, OmegaConfBaseException);
+create_exception!(omegaconf, ValidationError, OmegaConfBaseException);
+create_exception!(omegaconf, ReadonlyConfigError, OmegaConfBaseException);
+create_exception!(omegaconf, GrammarParseError, OmegaConfBaseException);
 create_exception!(
     omegaconf,
-    MissingMandatoryValue,
-    pyo3::exceptions::PyException
+    InterpolationResolutionError,
+    OmegaConfBaseException
+);
+create_exception!(
+    omegaconf,
+    UnsupportedInterpolationType,
+    InterpolationResolutionError
+);
+create_exception!(
+    omegaconf,
+    InterpolationKeyError,
+    InterpolationResolutionError
+);
+create_exception!(
+    omegaconf,
+    InterpolationToMissingValueError,
+    InterpolationResolutionError
+);
+create_exception!(
+    omegaconf,
+    InterpolationValidationError,
+    InterpolationResolutionError
 );
 
-/// Container base class for DictConfig and ListConfig
-/// This is used for type checking via isinstance(obj, Container)
-#[pyclass(name = "Container", subclass)]
+/// Raise the Python exception that matches an error of the Rust implementation.
+///
+/// OmegaConf's key, index, type and value errors also derive from the built-in
+/// exception of the same kind. Only the built-in one is raised here.
+pub(crate) fn to_py_err(error: OmegaConfError) -> PyErr {
+    let message = error.message;
+    match error.kind {
+        ErrorKind::MissingMandatoryValue => MissingMandatoryValue::new_err(message),
+        ErrorKind::Validation => ValidationError::new_err(message),
+        ErrorKind::Readonly => ReadonlyConfigError::new_err(message),
+        ErrorKind::ConfigKey => PyKeyError::new_err(message),
+        ErrorKind::ConfigType | ErrorKind::Type => PyTypeError::new_err(message),
+        ErrorKind::ConfigIndex => PyIndexError::new_err(message),
+        ErrorKind::ConfigValue => PyValueError::new_err(message),
+        ErrorKind::GrammarParse => GrammarParseError::new_err(message),
+        ErrorKind::InterpolationResolution => InterpolationResolutionError::new_err(message),
+        ErrorKind::UnsupportedInterpolationType => UnsupportedInterpolationType::new_err(message),
+        ErrorKind::InterpolationKey => InterpolationKeyError::new_err(message),
+        ErrorKind::InterpolationToMissingValue => {
+            InterpolationToMissingValueError::new_err(message)
+        }
+        ErrorKind::InterpolationValidation => InterpolationValidationError::new_err(message),
+    }
+}
+
+/// A config tree shared by the views on its nodes.
+#[pyclass(name = "_ConfigTree")]
+pub struct PyTree {
+    pub cfg: Config,
+}
+
+/// Base class of DictConfig and ListConfig, for `isinstance(obj, Container)`.
+#[pyclass(name = "Container", subclass, frozen)]
 pub struct PyContainer {}
 
 #[pymethods]
@@ -36,53 +98,250 @@ impl PyContainer {
     }
 }
 
-/// Register OmegaConf types and functions with the Python module
-pub fn register(m: &Bound<PyModule>) -> PyResult<()> {
-    // Create omegaconf submodule
-    let submod = PyModule::new(m.py(), "omegaconf")?;
+/// The tree and node behind a DictConfig or a ListConfig.
+pub(crate) fn view_of(obj: &Bound<'_, PyAny>) -> PyResult<(Py<PyTree>, NodeId)> {
+    let py = obj.py();
+    if let Ok(dict) = obj.cast::<PyDictConfig>() {
+        let dict = dict.get();
+        Ok((dict.tree.clone_ref(py), dict.id))
+    } else if let Ok(list) = obj.cast::<PyListConfig>() {
+        let list = list.get();
+        Ok((list.tree.clone_ref(py), list.id))
+    } else {
+        Err(PyTypeError::new_err(format!(
+            "Expected a DictConfig or a ListConfig, got {}",
+            obj.get_type().name()?
+        )))
+    }
+}
 
-    // Add classes
-    submod.add_class::<PyContainer>()?;
-    submod.add_class::<PyDictConfig>()?;
-    submod.add_class::<PyListConfig>()?;
-    submod.add_class::<PyOmegaConf>()?;
-    submod.add_class::<PyConfigValue>()?;
+/// Run `f` on the config of a tree.
+pub(crate) fn read<T>(
+    py: Python<'_>,
+    tree: &Py<PyTree>,
+    f: impl FnOnce(&Config) -> PyResult<T>,
+) -> PyResult<T> {
+    f(&tree.bind(py).try_borrow()?.cfg)
+}
 
-    // Add context managers
-    submod.add_class::<PyOpenDict>()?;
-    submod.add_class::<PyReadWrite>()?;
-    submod.add_class::<PyFlagOverride>()?;
+/// Run `f` on the config of a tree, to change it. This fails while the config is
+/// being read, such as from a resolver called by that config.
+pub(crate) fn write<T>(
+    py: Python<'_>,
+    tree: &Py<PyTree>,
+    f: impl FnOnce(&mut Config) -> Result<T, OmegaConfError>,
+) -> PyResult<T> {
+    f(&mut tree.bind(py).try_borrow_mut()?.cfg).map_err(to_py_err)
+}
 
-    // Add constants
-    submod.add("MISSING", "???")?;
+/// A DictConfig or ListConfig for a container node.
+pub(crate) fn node_view(
+    py: Python<'_>,
+    tree: Py<PyTree>,
+    cfg: &Config,
+    id: NodeId,
+) -> PyResult<Py<PyAny>> {
+    let base = PyClassInitializer::from(PyContainer {});
+    if cfg.is_dict(id) {
+        Ok(Py::new(py, base.add_subclass(PyDictConfig { tree, id }))?.into_any())
+    } else {
+        Ok(Py::new(py, base.add_subclass(PyListConfig { tree, id }))?.into_any())
+    }
+}
 
-    // Add exceptions
-    submod.add(
-        "MissingMandatoryValue",
-        m.py().get_type::<MissingMandatoryValue>(),
-    )?;
+/// A DictConfig or ListConfig for a new config.
+pub(crate) fn new_config(py: Python<'_>, cfg: Config) -> PyResult<Py<PyAny>> {
+    let root = cfg.root();
+    let tree = Py::new(py, PyTree { cfg })?;
+    read(py, &tree.clone_ref(py), |cfg| {
+        node_view(py, tree, cfg, root)
+    })
+}
 
-    m.add_submodule(&submod)?;
+/// The Python object for what a read returned: a view for a container, a plain value
+/// otherwise. A container computed by a resolver is a new read-only config.
+pub(crate) fn resolved_to_py(
+    py: Python<'_>,
+    tree: &Py<PyTree>,
+    cfg: &Config,
+    resolved: Resolved,
+) -> PyResult<Py<PyAny>> {
+    match resolved {
+        Resolved::Node(id) if cfg.is_container(id) && !cfg.is_none(id) => {
+            node_view(py, tree.clone_ref(py), cfg, id)
+        }
+        Resolved::Node(id) => {
+            config_value_to_py(py, &cfg.to_container(id, false, false).map_err(to_py_err)?)
+        }
+        Resolved::Value(value @ (ConfigValue::Dict(_) | ConfigValue::List(_))) => {
+            let mut computed = Config::new(value).map_err(to_py_err)?;
+            computed.set_flag(computed.root(), "readonly", Some(true));
+            new_config(py, computed)
+        }
+        Resolved::Value(value) => config_value_to_py(py, &value),
+    }
+}
 
-    // Also register at top level for convenience
+/// The name a dict key is stored under and, for a key that is not a string, the key.
+pub(crate) fn key_of(key: &Bound<'_, PyAny>) -> PyResult<(String, Option<ConfigValue>)> {
+    if let Ok(name) = key.cast::<PyString>() {
+        return Ok((name.to_string(), None));
+    }
+    let typed = if key.is_instance_of::<PyBool>() {
+        ConfigValue::Bool(key.extract()?)
+    } else if key.is_instance_of::<PyInt>() {
+        ConfigValue::Int(key.extract()?)
+    } else if key.is_instance_of::<PyFloat>() {
+        ConfigValue::Float(key.extract()?)
+    } else {
+        return Err(PyKeyError::new_err(format!(
+            "Unsupported key type {}",
+            key.get_type().name()?
+        )));
+    };
+    Ok((typed.to_string(), Some(typed)))
+}
+
+/// Whether an object is a DictConfig or ListConfig of the omegaconf package.
+fn is_vanilla_container(obj: &Bound<'_, PyAny>) -> bool {
+    obj.get_type()
+        .module()
+        .is_ok_and(|module| module == "omegaconf.dictconfig" || module == "omegaconf.listconfig")
+}
+
+/// Convert a Python object to a plain value.
+///
+/// Configs of this module and of the omegaconf package are accepted anywhere in the
+/// object. They are copied without resolving their interpolations. A config of the
+/// omegaconf package loses its types and flags.
+pub(crate) fn to_value(obj: &Bound<'_, PyAny>) -> PyResult<ConfigValue> {
+    let py = obj.py();
+    if obj.is_none() {
+        Ok(ConfigValue::Null)
+    } else if obj.is_instance_of::<PyBool>() {
+        Ok(ConfigValue::Bool(obj.extract()?))
+    } else if obj.is_instance_of::<PyInt>() {
+        Ok(ConfigValue::Int(obj.extract()?))
+    } else if obj.is_instance_of::<PyFloat>() {
+        Ok(ConfigValue::Float(obj.extract()?))
+    } else if let Ok(text) = obj.cast::<PyString>() {
+        Ok(ConfigValue::String(text.to_string()))
+    } else if let Ok(dict) = obj.cast::<PyDict>() {
+        let mut out = ConfigDict::new();
+        for (key, value) in dict.iter() {
+            let value = to_value(&value)?;
+            match key_of(&key)? {
+                (name, None) => out.insert(name, value),
+                (_, Some(typed)) => out.insert_typed(typed, value),
+            }
+        }
+        Ok(ConfigValue::Dict(out))
+    } else if obj.is_instance_of::<PyList>() || obj.is_instance_of::<PyTuple>() {
+        let mut out = Vec::new();
+        for item in obj.try_iter()? {
+            out.push(to_value(&item?)?);
+        }
+        Ok(ConfigValue::List(out))
+    } else if let Ok((tree, id)) = view_of(obj) {
+        read(py, &tree, |cfg| {
+            cfg.to_container(id, false, false).map_err(to_py_err)
+        })
+    } else if is_vanilla_container(obj) {
+        let kwargs = PyDict::new(py);
+        kwargs.set_item("resolve", false)?;
+        let plain = py.import("omegaconf")?.getattr("OmegaConf")?.call_method(
+            "to_container",
+            (obj,),
+            Some(&kwargs),
+        )?;
+        to_value(&plain)
+    } else {
+        Err(ValidationError::new_err(format!(
+            "Unsupported value type: {}",
+            obj.get_type().name()?
+        )))
+    }
+}
+
+/// Whether a node holds the same values as a Python object. Interpolations are
+/// compared as written.
+pub(crate) fn equals(
+    py: Python<'_>,
+    tree: &Py<PyTree>,
+    id: NodeId,
+    other: &Bound<'_, PyAny>,
+) -> PyResult<bool> {
+    let Ok(other) = to_value(other).and_then(|value| Config::new(value).map_err(to_py_err)) else {
+        return Ok(false);
+    };
+    let other = other.to_container(other.root(), false, false);
+    read(py, tree, |cfg| {
+        Ok(cfg.to_container(id, false, false).map_err(to_py_err)? == other.map_err(to_py_err)?)
+    })
+}
+
+/// Temporarily clear the struct flag of a config: `with open_dict(cfg): ...`
+#[pyfunction]
+fn open_dict(config: Py<PyAny>) -> PyFlagOverride {
+    PyFlagOverride::single(config, "struct", Some(false))
+}
+
+/// Temporarily clear the readonly flag of a config: `with read_write(cfg): ...`
+#[pyfunction]
+fn read_write(config: Py<PyAny>) -> PyFlagOverride {
+    PyFlagOverride::single(config, "readonly", Some(false))
+}
+
+fn add_all(m: &Bound<PyModule>) -> PyResult<()> {
+    let py = m.py();
     m.add_class::<PyContainer>()?;
     m.add_class::<PyDictConfig>()?;
     m.add_class::<PyListConfig>()?;
     m.add_class::<PyOmegaConf>()?;
-
-    // Add context managers at top level
-    m.add_class::<PyOpenDict>()?;
-    m.add_class::<PyReadWrite>()?;
     m.add_class::<PyFlagOverride>()?;
-
-    // Add MISSING at top level
+    m.add_function(wrap_pyfunction!(open_dict, m)?)?;
+    m.add_function(wrap_pyfunction!(read_write, m)?)?;
     m.add("MISSING", "???")?;
-
-    // Add exceptions at top level
+    m.add(
+        "OmegaConfBaseException",
+        py.get_type::<OmegaConfBaseException>(),
+    )?;
     m.add(
         "MissingMandatoryValue",
-        m.py().get_type::<MissingMandatoryValue>(),
+        py.get_type::<MissingMandatoryValue>(),
     )?;
-
+    m.add("ValidationError", py.get_type::<ValidationError>())?;
+    m.add("ReadonlyConfigError", py.get_type::<ReadonlyConfigError>())?;
+    m.add("GrammarParseError", py.get_type::<GrammarParseError>())?;
+    m.add(
+        "InterpolationResolutionError",
+        py.get_type::<InterpolationResolutionError>(),
+    )?;
+    m.add(
+        "UnsupportedInterpolationType",
+        py.get_type::<UnsupportedInterpolationType>(),
+    )?;
+    m.add(
+        "InterpolationKeyError",
+        py.get_type::<InterpolationKeyError>(),
+    )?;
+    m.add(
+        "InterpolationToMissingValueError",
+        py.get_type::<InterpolationToMissingValueError>(),
+    )?;
+    m.add(
+        "InterpolationValidationError",
+        py.get_type::<InterpolationValidationError>(),
+    )?;
     Ok(())
+}
+
+/// Register the OmegaConf types and functions, in an `omegaconf` submodule and at the
+/// top level of the extension module.
+pub fn register(m: &Bound<PyModule>) -> PyResult<()> {
+    let submodule = PyModule::new(m.py(), "omegaconf")?;
+    add_all(&submodule)?;
+    submodule.add_class::<PyConfigValue>()?;
+    m.add_submodule(&submodule)?;
+    add_all(m)
 }

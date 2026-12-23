@@ -15,7 +15,7 @@ use lerna::config::{ConfigLoader as RustConfigLoader, SearchPathEntry as RustSea
 use lerna::ObjectType;
 
 /// Convert ConfigValue to a Python object
-fn config_value_to_py(py: Python, value: &ConfigValue) -> PyResult<Py<PyAny>> {
+pub(crate) fn config_value_to_py(py: Python, value: &ConfigValue) -> PyResult<Py<PyAny>> {
     match value {
         ConfigValue::Null => Ok(py.None()),
         ConfigValue::Bool(b) => Ok((*b).into_pyobject(py)?.to_owned().into_any().unbind()),

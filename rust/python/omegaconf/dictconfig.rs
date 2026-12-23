@@ -1,332 +1,227 @@
-// Copyright (c) Facebook, Inc. and its affiliates. All Rights Reserved
-//! PyDictConfig - Python bindings for DictConfig
+// Copyright (c) Lerna Contributors. All Rights Reserved
+//! PyDictConfig - Python bindings for a dict node of a config
 
-use pyo3::exceptions::{PyKeyError, PyRuntimeError, PyTypeError};
+use pyo3::exceptions::{PyAttributeError, PyKeyError};
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList};
-use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
+use pyo3::types::{PyIterator, PyList};
 
-use lerna::omegaconf::{
-    AnyNode, ConfigValue, DictConfig, ListConfig, Node, NodeContent, NodeType, NodeValue, OmegaConf,
+use lerna::config::{ConfigDict, ConfigValue};
+use lerna::omegaconf::{Config, ErrorKind, NodeId};
+
+use super::{
+    equals, key_of, read, resolved_to_py, to_py_err, to_value, write, PyContainer, PyTree,
 };
 
-use crate::omegaconf::listconfig::PyListConfig;
-
 /// Python-facing DictConfig class
-#[pyclass(name = "DictConfig")]
-#[derive(Debug)]
+#[pyclass(name = "DictConfig", extends = PyContainer, frozen)]
 pub struct PyDictConfig {
-    pub inner: Arc<RwLock<DictConfig>>,
+    pub tree: Py<PyTree>,
+    pub id: NodeId,
+}
+
+impl PyDictConfig {
+    fn get_item(&self, py: Python<'_>, name: &str) -> PyResult<Py<PyAny>> {
+        read(py, &self.tree, |cfg| {
+            let resolved = cfg.get(self.id, name).map_err(to_py_err)?;
+            resolved_to_py(py, &self.tree, cfg, resolved)
+        })
+    }
+
+    fn set_item(
+        &self,
+        py: Python<'_>,
+        key: &Bound<'_, PyAny>,
+        value: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
+        let value = to_value(value)?;
+        let (name, typed) = key_of(key)?;
+        write(py, &self.tree, |cfg| match typed {
+            Some(typed) => cfg.set_typed_key(self.id, typed, &value),
+            None => cfg.set(self.id, &name, &value),
+        })
+    }
+
+    /// The keys as Python objects, with the type they were given.
+    fn py_keys(&self, py: Python<'_>, cfg: &Config) -> PyResult<Vec<Py<PyAny>>> {
+        cfg.keys(self.id)
+            .iter()
+            .map(|name| {
+                let child = cfg
+                    .child(self.id, name)
+                    .and_then(|child| cfg.typed_key(child));
+                match child {
+                    Some(typed) => crate::config::config_value_to_py(py, typed),
+                    None => Ok(name.into_pyobject(py)?.into_any().unbind()),
+                }
+            })
+            .collect()
+    }
 }
 
 #[pymethods]
 impl PyDictConfig {
-    /// Create a new empty DictConfig
     #[new]
     #[pyo3(signature = (content=None))]
-    pub fn new(content: Option<&Bound<PyDict>>) -> PyResult<Self> {
-        let cfg = match content {
-            Some(dict) => {
-                let mut map = HashMap::new();
-                for (key, value) in dict.iter() {
-                    let key_str: String = key.extract()?;
-                    let config_value = py_to_config_value(&value)?;
-                    map.insert(key_str, config_value);
-                }
-                OmegaConf::create_dict(map)
-            }
-            None => DictConfig::new(),
+    fn new(
+        py: Python<'_>,
+        content: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<PyClassInitializer<Self>> {
+        let value = match content {
+            Some(content) => to_value(content)?,
+            None => ConfigValue::Dict(ConfigDict::new()),
         };
-        Ok(Self {
-            inner: Arc::new(RwLock::new(cfg)),
+        if !matches!(value, ConfigValue::Dict(_)) {
+            return Err(super::ValidationError::new_err(
+                "DictConfig content must be a dict",
+            ));
+        }
+        let cfg = Config::new(value).map_err(to_py_err)?;
+        let id = cfg.root();
+        let tree = Py::new(py, PyTree { cfg })?;
+        Ok(PyClassInitializer::from(PyContainer {}).add_subclass(Self { tree, id }))
+    }
+
+    fn __getitem__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        self.get_item(py, &key_of(key)?.0)
+    }
+
+    fn __getattr__(&self, py: Python<'_>, name: &str) -> PyResult<Py<PyAny>> {
+        self.get_item(py, name).map_err(|error| {
+            if error.is_instance_of::<PyKeyError>(py) {
+                PyAttributeError::new_err(format!("Missing key {name}"))
+            } else {
+                error
+            }
         })
     }
 
-    /// Get a value by key
-    fn __getitem__(&self, key: &str) -> PyResult<Py<PyAny>> {
-        Python::attach(|py| {
-            let cfg = self.inner.read().map_err(|e| {
-                PyRuntimeError::new_err(format!("Failed to lock DictConfig: {}", e))
-            })?;
-            match cfg.get(key) {
-                Some(node) => node_arc_to_py(node, py),
-                None => Err(PyKeyError::new_err(format!("Key not found: {}", key))),
-            }
+    fn __setitem__(
+        &self,
+        py: Python<'_>,
+        key: &Bound<'_, PyAny>,
+        value: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
+        self.set_item(py, key, value)
+    }
+
+    fn __setattr__(
+        &self,
+        py: Python<'_>,
+        name: &Bound<'_, PyAny>,
+        value: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
+        self.set_item(py, name, value)
+    }
+
+    fn __delitem__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<()> {
+        let (name, _) = key_of(key)?;
+        write(py, &self.tree, |cfg| cfg.delete(self.id, &name))
+    }
+
+    /// A key is in the config if it has a value that is not missing.
+    fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
+        let Ok((name, _)) = key_of(key) else {
+            return Ok(false);
+        };
+        read(py, &self.tree, |cfg| {
+            Ok(match cfg.get(self.id, &name) {
+                Ok(_) => true,
+                Err(error) => error.kind.is_interpolation_resolution(),
+            })
         })
     }
 
-    /// Set a value by key
-    fn __setitem__(&mut self, key: &str, value: &Bound<PyAny>) -> PyResult<()> {
-        let config_value = py_to_config_value(value)?;
-        let node = config_value_to_node(config_value);
-        let mut cfg = self
-            .inner
-            .write()
-            .map_err(|e| PyRuntimeError::new_err(format!("Failed to lock DictConfig: {}", e)))?;
-        cfg.set(key, node)
-            .map_err(|e| PyRuntimeError::new_err(format!("{}", e)))
+    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+        read(py, &self.tree, |cfg| Ok(cfg.len(self.id)))
     }
 
-    /// Delete a value by key
-    fn __delitem__(&mut self, key: &str) -> PyResult<()> {
-        let mut cfg = self
-            .inner
-            .write()
-            .map_err(|e| PyRuntimeError::new_err(format!("Failed to lock DictConfig: {}", e)))?;
-        let _ = cfg.remove(key);
-        Ok(())
+    fn __iter__(&self, py: Python<'_>) -> PyResult<Py<PyIterator>> {
+        let keys = self.keys(py)?;
+        Ok(PyList::new(py, keys)?.try_iter()?.unbind())
     }
 
-    /// Check if a key exists
-    fn __contains__(&self, key: &str) -> PyResult<bool> {
-        let cfg = self
-            .inner
-            .read()
-            .map_err(|e| PyRuntimeError::new_err(format!("Failed to lock DictConfig: {}", e)))?;
-        Ok(cfg.contains_key(key))
+    fn keys(&self, py: Python<'_>) -> PyResult<Vec<Py<PyAny>>> {
+        read(py, &self.tree, |cfg| self.py_keys(py, cfg))
     }
 
-    /// Get the number of keys
-    fn __len__(&self) -> PyResult<usize> {
-        let cfg = self
-            .inner
-            .read()
-            .map_err(|e| PyRuntimeError::new_err(format!("Failed to lock DictConfig: {}", e)))?;
-        Ok(cfg.len_internal())
+    fn values(&self, py: Python<'_>) -> PyResult<Vec<Py<PyAny>>> {
+        read(py, &self.tree, |cfg| {
+            cfg.keys(self.id)
+                .iter()
+                .map(|name| {
+                    let resolved = cfg.get(self.id, name).map_err(to_py_err)?;
+                    resolved_to_py(py, &self.tree, cfg, resolved)
+                })
+                .collect()
+        })
     }
 
-    /// Get all keys
-    fn keys(&self) -> PyResult<Vec<String>> {
-        let cfg = self
-            .inner
-            .read()
-            .map_err(|e| PyRuntimeError::new_err(format!("Failed to lock DictConfig: {}", e)))?;
-        Ok(cfg.keys_iter().cloned().collect())
+    fn items(&self, py: Python<'_>) -> PyResult<Vec<(Py<PyAny>, Py<PyAny>)>> {
+        Ok(self.keys(py)?.into_iter().zip(self.values(py)?).collect())
     }
 
-    /// Get all values
-    fn values(&self, py: Python) -> PyResult<Vec<Py<PyAny>>> {
-        let cfg = self
-            .inner
-            .read()
-            .map_err(|e| PyRuntimeError::new_err(format!("Failed to lock DictConfig: {}", e)))?;
-        let mut result = Vec::new();
-        for key in cfg.keys_iter() {
-            if let Some(node) = cfg.get(key) {
-                result.push(node_arc_to_py(node, py)?);
-            }
-        }
-        Ok(result)
-    }
-
-    /// Get all items as (key, value) pairs
-    fn items(&self, py: Python) -> PyResult<Vec<(String, Py<PyAny>)>> {
-        let cfg = self
-            .inner
-            .read()
-            .map_err(|e| PyRuntimeError::new_err(format!("Failed to lock DictConfig: {}", e)))?;
-        let mut result = Vec::new();
-        for key in cfg.keys_iter() {
-            if let Some(node) = cfg.get(key) {
-                let value = node_arc_to_py(node, py)?;
-                result.push((key.clone(), value));
-            }
-        }
-        Ok(result)
-    }
-
-    /// Get a value with a default
+    /// The value at `key`, or `default` if the key is absent or its value is missing.
     #[pyo3(signature = (key, default=None))]
-    fn get(&self, py: Python, key: &str, default: Option<&Bound<PyAny>>) -> PyResult<Py<PyAny>> {
-        let cfg = self
-            .inner
-            .read()
-            .map_err(|e| PyRuntimeError::new_err(format!("Failed to lock DictConfig: {}", e)))?;
-        match cfg.get(key) {
-            Some(node) => node_arc_to_py(node, py),
-            None => match default {
-                Some(d) => Ok(d.clone().unbind()),
-                None => Ok(py.None()),
-            },
-        }
-    }
-
-    /// String representation
-    fn __repr__(&self) -> PyResult<String> {
-        let cfg = self
-            .inner
-            .read()
-            .map_err(|e| PyRuntimeError::new_err(format!("Failed to lock DictConfig: {}", e)))?;
-        let keys: Vec<String> = cfg.keys_iter().cloned().collect();
-        Ok(format!("DictConfig({{{}}})", keys.join(", ")))
-    }
-
-    /// Get the value of a flag (struct, readonly)
-    fn _get_flag(&self, flag: &str) -> PyResult<Option<bool>> {
-        let cfg = self
-            .inner
-            .read()
-            .map_err(|e| PyRuntimeError::new_err(format!("Failed to lock DictConfig: {}", e)))?;
-        Ok(cfg.get_flag(flag))
-    }
-
-    /// Set the value of a flag (struct, readonly)
-    fn _set_flag(&mut self, flag: &str, value: Option<bool>) -> PyResult<()> {
-        let mut cfg = self
-            .inner
-            .write()
-            .map_err(|e| PyRuntimeError::new_err(format!("Failed to lock DictConfig: {}", e)))?;
-        cfg.set_flag(flag, value);
-        Ok(())
-    }
-
-    /// Check if this is a struct (frozen schema)
-    fn _is_struct(&self) -> PyResult<bool> {
-        let cfg = self
-            .inner
-            .read()
-            .map_err(|e| PyRuntimeError::new_err(format!("Failed to lock DictConfig: {}", e)))?;
-        Ok(cfg.is_struct())
-    }
-
-    /// Check if this is readonly
-    fn _is_readonly(&self) -> PyResult<bool> {
-        let cfg = self
-            .inner
-            .read()
-            .map_err(|e| PyRuntimeError::new_err(format!("Failed to lock DictConfig: {}", e)))?;
-        Ok(cfg.is_readonly())
-    }
-}
-
-/// Convert a Python object to a ConfigValue
-pub fn py_to_config_value(obj: &Bound<PyAny>) -> PyResult<ConfigValue> {
-    if obj.is_none() {
-        return Ok(ConfigValue::None);
-    }
-
-    // Check for MISSING
-    if let Ok(s) = obj.extract::<String>() {
-        if s == "???" {
-            return Ok(ConfigValue::Missing);
-        } else if s.starts_with("${") && s.ends_with("}") {
-            return Ok(ConfigValue::Interpolation(s));
-        }
-        return Ok(ConfigValue::String(s));
-    }
-
-    if let Ok(b) = obj.extract::<bool>() {
-        return Ok(ConfigValue::Bool(b));
-    }
-
-    if let Ok(i) = obj.extract::<i64>() {
-        return Ok(ConfigValue::Int(i));
-    }
-
-    if let Ok(f) = obj.extract::<f64>() {
-        return Ok(ConfigValue::Float(f));
-    }
-
-    if let Ok(list) = obj.cast::<PyList>() {
-        let mut items = Vec::new();
-        for item in list.iter() {
-            items.push(py_to_config_value(&item)?);
-        }
-        return Ok(ConfigValue::List(items));
-    }
-
-    if let Ok(dict) = obj.cast::<PyDict>() {
-        let mut map = HashMap::new();
-        for (key, value) in dict.iter() {
-            let key_str: String = key.extract()?;
-            map.insert(key_str, py_to_config_value(&value)?);
-        }
-        return Ok(ConfigValue::Dict(map));
-    }
-
-    Err(PyTypeError::new_err(format!(
-        "Unsupported type for config value: {}",
-        obj.get_type().name()?
-    )))
-}
-
-/// Convert an Arc<RwLock<dyn Node>> to a Python object
-/// This handles both value nodes and container nodes (DictConfig, ListConfig)
-pub fn node_arc_to_py(node: Arc<RwLock<dyn Node>>, py: Python) -> PyResult<Py<PyAny>> {
-    let guard = node
-        .read()
-        .map_err(|e| PyRuntimeError::new_err(format!("Failed to lock node: {}", e)))?;
-
-    // Check the node type first
-    match guard.node_type() {
-        NodeType::Dict => {
-            // Use as_any() to downcast to DictConfig
-            if let Some(dict_config) = guard.as_any().downcast_ref::<DictConfig>() {
-                let cloned = dict_config.clone();
-                drop(guard); // Release the read lock
-                let py_dict = PyDictConfig {
-                    inner: Arc::new(RwLock::new(cloned)),
-                };
-                Ok(py_dict.into_pyobject(py)?.into_any().unbind())
-            } else {
-                Err(PyRuntimeError::new_err("Failed to downcast to DictConfig"))
+    fn get(
+        &self,
+        py: Python<'_>,
+        key: &Bound<'_, PyAny>,
+        default: Option<Py<PyAny>>,
+    ) -> PyResult<Py<PyAny>> {
+        let (name, _) = key_of(key)?;
+        read(py, &self.tree, |cfg| match cfg.get(self.id, &name) {
+            Ok(resolved) => resolved_to_py(py, &self.tree, cfg, resolved),
+            Err(error)
+                if matches!(
+                    error.kind,
+                    ErrorKind::ConfigKey | ErrorKind::MissingMandatoryValue
+                ) =>
+            {
+                Ok(default.unwrap_or_else(|| py.None()))
             }
-        }
-        NodeType::List => {
-            // Use as_any() to downcast to ListConfig
-            if let Some(list_config) = guard.as_any().downcast_ref::<ListConfig>() {
-                let cloned = list_config.clone();
-                drop(guard); // Release the read lock
-                let py_list = PyListConfig {
-                    inner: Arc::new(RwLock::new(cloned)),
-                };
-                Ok(py_list.into_pyobject(py)?.into_any().unbind())
-            } else {
-                Err(PyRuntimeError::new_err("Failed to downcast to ListConfig"))
-            }
-        }
-        NodeType::Value => {
-            // Regular value node
-            let content = guard.content();
-            match content {
-                NodeContent::None => Ok(py.None()),
-                NodeContent::Missing => Ok("???".into_pyobject(py)?.into_any().unbind()),
-                NodeContent::Interpolation(s) => Ok(s.into_pyobject(py)?.into_any().unbind()),
-                NodeContent::Value(v) => match v {
-                    NodeValue::Bool(b) => {
-                        Ok((*b).into_pyobject(py)?.to_owned().into_any().unbind())
-                    }
-                    NodeValue::Int(i) => Ok((*i).into_pyobject(py)?.to_owned().into_any().unbind()),
-                    NodeValue::Float(f) => {
-                        Ok((*f).into_pyobject(py)?.to_owned().into_any().unbind())
-                    }
-                    NodeValue::String(s) => Ok(s.into_pyobject(py)?.into_any().unbind()),
-                    NodeValue::Bytes(b) => Ok(b.clone().into_pyobject(py)?.into_any().unbind()),
-                },
-            }
-        }
+            Err(error) => Err(to_py_err(error)),
+        })
     }
-}
 
-/// Convert a ConfigValue to a Node
-fn config_value_to_node(value: ConfigValue) -> Arc<RwLock<dyn Node>> {
-    match value {
-        ConfigValue::None => Arc::new(RwLock::new(AnyNode::new(None))),
-        ConfigValue::Missing => Arc::new(RwLock::new(AnyNode::missing())),
-        ConfigValue::Bool(v) => Arc::new(RwLock::new(AnyNode::with_value(NodeValue::Bool(v)))),
-        ConfigValue::Int(v) => Arc::new(RwLock::new(AnyNode::with_value(NodeValue::Int(v)))),
-        ConfigValue::Float(v) => Arc::new(RwLock::new(AnyNode::with_value(NodeValue::Float(v)))),
-        ConfigValue::String(v) => Arc::new(RwLock::new(AnyNode::with_value(NodeValue::String(v)))),
-        ConfigValue::Bytes(v) => Arc::new(RwLock::new(AnyNode::with_value(NodeValue::Bytes(v)))),
-        ConfigValue::List(v) => {
-            let child = OmegaConf::create_list(v);
-            Arc::new(RwLock::new(child))
-        }
-        ConfigValue::Dict(v) => {
-            let child = OmegaConf::create_dict(v);
-            Arc::new(RwLock::new(child))
-        }
-        ConfigValue::Interpolation(v) => Arc::new(RwLock::new(AnyNode::interpolation(v))),
+    /// Equal to a dict or a config holding the same values. Interpolations are
+    /// compared as written.
+    fn __eq__(&self, py: Python<'_>, other: &Bound<'_, PyAny>) -> PyResult<bool> {
+        equals(py, &self.tree, self.id, other)
+    }
+
+    fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
+        let plain = read(py, &self.tree, |cfg| {
+            crate::config::config_value_to_py(
+                py,
+                &cfg.to_container(self.id, false, false).map_err(to_py_err)?,
+            )
+        })?;
+        Ok(plain.bind(py).repr()?.to_string())
+    }
+
+    /// The value of a flag on this node or its closest ancestor that sets it.
+    fn _get_flag(&self, py: Python<'_>, flag: &str) -> PyResult<Option<bool>> {
+        read(py, &self.tree, |cfg| Ok(cfg.get_flag(self.id, flag)))
+    }
+
+    /// The value of a flag set on this node itself.
+    fn _get_node_flag(&self, py: Python<'_>, flag: &str) -> PyResult<Option<bool>> {
+        read(py, &self.tree, |cfg| Ok(cfg.node_flag(self.id, flag)))
+    }
+
+    #[pyo3(signature = (flag, value))]
+    fn _set_flag(&self, py: Python<'_>, flag: &str, value: Option<bool>) -> PyResult<()> {
+        write(py, &self.tree, |cfg| {
+            cfg.set_flag(self.id, flag, value);
+            Ok(())
+        })
+    }
+
+    fn _is_struct(&self, py: Python<'_>) -> PyResult<bool> {
+        Ok(self._get_flag(py, "struct")? == Some(true))
+    }
+
+    fn _is_readonly(&self, py: Python<'_>) -> PyResult<bool> {
+        Ok(self._get_flag(py, "readonly")? == Some(true))
     }
 }
