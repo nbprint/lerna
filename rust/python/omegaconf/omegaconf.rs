@@ -1,16 +1,23 @@
-// Copyright (c) Facebook, Inc. and its affiliates. All Rights Reserved
-//! PyOmegaConf - Python bindings for OmegaConf API
+// Copyright (c) Lerna Contributors. All Rights Reserved
+//! OmegaConf main API bindings
 
-use pyo3::exceptions::PyRuntimeError;
-use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList};
 use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
 
-use lerna::omegaconf::{ConfigValue as RustConfigValue, DictConfig, OmegaConf};
+use pyo3::exceptions::{PyIOError, PyNotImplementedError};
+use pyo3::prelude::*;
+use pyo3::types::{PyString, PyTuple};
 
-use super::dictconfig::{py_to_config_value, PyDictConfig};
-use super::listconfig::PyListConfig;
+use lerna::config::{ConfigDict, ConfigValue};
+use lerna::omegaconf::{
+    clear_resolver, clear_resolvers, has_resolver, register_resolver, Config, ErrorKind,
+    ListMergeMode, OmegaConfError, Resolved,
+};
+
+use super::{
+    key_of, new_config, read, resolved_to_py, to_py_err, to_value, view_of, write, PyDictConfig,
+    PyListConfig,
+};
+use crate::config::config_value_to_py;
 
 /// Python-facing ConfigValue enum
 #[pyclass(name = "ConfigValue", from_py_object)]
@@ -85,299 +92,333 @@ impl PyConfigValue {
     }
 }
 
+/// A standalone config for an argument of `OmegaConf.merge`.
+fn to_config(obj: &Bound<'_, PyAny>) -> PyResult<Config> {
+    if let Ok((tree, id)) = view_of(obj) {
+        let whole = read(obj.py(), &tree, |cfg| {
+            Ok((cfg.root() == id).then(|| cfg.clone()))
+        })?;
+        if let Some(cfg) = whole {
+            return Ok(cfg);
+        }
+    }
+    Config::new(to_value(obj)?).map_err(to_py_err)
+}
+
 /// Python-facing OmegaConf class with static methods
 #[pyclass(name = "OmegaConf")]
 pub struct PyOmegaConf;
 
 #[pymethods]
 impl PyOmegaConf {
-    /// Create a new OmegaConf config from various types
+    /// Create a config from a dict, a list, a YAML string or another config.
     #[staticmethod]
     #[pyo3(signature = (obj=None))]
-    fn create(obj: Option<&Bound<PyAny>>) -> PyResult<Py<PyAny>> {
-        Python::attach(|py| {
-            match obj {
-                None => {
-                    let cfg = PyDictConfig::new(None)?;
-                    Ok(cfg.into_pyobject(py)?.into_any().unbind())
-                }
-                Some(o) => {
-                    if let Ok(dict) = o.cast::<PyDict>() {
-                        let cfg = PyDictConfig::new(Some(dict))?;
-                        Ok(cfg.into_pyobject(py)?.into_any().unbind())
-                    } else if let Ok(list) = o.cast::<PyList>() {
-                        let cfg = PyListConfig::new(Some(list))?;
-                        Ok(cfg.into_pyobject(py)?.into_any().unbind())
-                    } else if let Ok(s) = o.extract::<String>() {
-                        // Parse YAML string
-                        // For now, just create a dict with the string as a key
-                        let mut map = HashMap::new();
-                        map.insert(s, RustConfigValue::None);
-                        let cfg = OmegaConf::create_dict(map);
-                        let py_cfg = PyDictConfig {
-                            inner: Arc::new(RwLock::new(cfg)),
-                        };
-                        Ok(py_cfg.into_pyobject(py)?.into_any().unbind())
-                    } else {
-                        Err(PyRuntimeError::new_err(format!(
-                            "Cannot create OmegaConf from type: {}",
-                            o.get_type().name()?
-                        )))
-                    }
-                }
-            }
+    fn create(py: Python<'_>, obj: Option<&Bound<'_, PyAny>>) -> PyResult<Py<PyAny>> {
+        let cfg = match obj {
+            None => Config::new(ConfigValue::Dict(ConfigDict::new())),
+            Some(obj) => match obj.cast::<PyString>() {
+                Ok(yaml) => Config::from_yaml(&yaml.to_string()),
+                Err(_) => Config::new(to_value(obj)?),
+            },
+        };
+        new_config(py, cfg.map_err(to_py_err)?)
+    }
+
+    /// Create a config from a YAML string.
+    #[staticmethod]
+    fn from_yaml(py: Python<'_>, yaml: &str) -> PyResult<Py<PyAny>> {
+        new_config(py, Config::from_yaml(yaml).map_err(to_py_err)?)
+    }
+
+    /// Create a config from a YAML file.
+    #[staticmethod]
+    fn load(py: Python<'_>, path: &str) -> PyResult<Py<PyAny>> {
+        let yaml = std::fs::read_to_string(path)
+            .map_err(|e| PyIOError::new_err(format!("Failed to read '{path}': {e}")))?;
+        new_config(py, Config::from_yaml(&yaml).map_err(to_py_err)?)
+    }
+
+    /// Whether the value at `key` is missing, directly or through an interpolation.
+    #[staticmethod]
+    fn is_missing(
+        py: Python<'_>,
+        cfg: &Bound<'_, PyAny>,
+        key: &Bound<'_, PyAny>,
+    ) -> PyResult<bool> {
+        let (tree, id) = view_of(cfg)?;
+        let name = item_name(cfg, key)?;
+        read(py, &tree, |cfg| {
+            let Some(child) = cfg.child(id, &name) else {
+                return Ok(false);
+            };
+            Ok(match cfg.deref(child) {
+                Ok(_) => false,
+                Err(error) => matches!(
+                    error.kind,
+                    ErrorKind::MissingMandatoryValue | ErrorKind::InterpolationToMissingValue
+                ),
+            })
         })
     }
 
-    /// Check if a value is MISSING
+    /// Whether the value at `key` is an interpolation.
     #[staticmethod]
-    fn is_missing(cfg: &PyDictConfig, key: &str) -> PyResult<bool> {
-        let inner = cfg
-            .inner
-            .read()
-            .map_err(|e| PyRuntimeError::new_err(format!("Failed to lock DictConfig: {}", e)))?;
-        Ok(OmegaConf::is_missing_dict(&inner, key))
+    fn is_interpolation(
+        py: Python<'_>,
+        cfg: &Bound<'_, PyAny>,
+        key: &Bound<'_, PyAny>,
+    ) -> PyResult<bool> {
+        let (tree, id) = view_of(cfg)?;
+        let name = item_name(cfg, key)?;
+        read(py, &tree, |cfg| {
+            Ok(cfg
+                .child(id, &name)
+                .is_some_and(|child| cfg.is_interpolation(child)))
+        })
     }
 
-    /// Check if a value is an interpolation
     #[staticmethod]
-    fn is_interpolation(cfg: &PyDictConfig, key: &str) -> PyResult<bool> {
-        let inner = cfg
-            .inner
-            .read()
-            .map_err(|e| PyRuntimeError::new_err(format!("Failed to lock DictConfig: {}", e)))?;
-        Ok(OmegaConf::is_interpolation_dict(&inner, key))
+    #[pyo3(signature = (cfg, value))]
+    fn set_readonly(py: Python<'_>, cfg: &Bound<'_, PyAny>, value: Option<bool>) -> PyResult<()> {
+        set_flag(py, cfg, "readonly", value)
     }
 
-    /// Set the readonly flag
     #[staticmethod]
-    fn set_readonly(cfg: &mut PyDictConfig, value: Option<bool>) -> PyResult<()> {
-        let mut inner = cfg
-            .inner
-            .write()
-            .map_err(|e| PyRuntimeError::new_err(format!("Failed to lock DictConfig: {}", e)))?;
-        OmegaConf::set_readonly_dict(&mut inner, value);
-        Ok(())
+    fn is_readonly(py: Python<'_>, cfg: &Bound<'_, PyAny>) -> PyResult<Option<bool>> {
+        get_flag(py, cfg, "readonly")
     }
 
-    /// Get the readonly flag
     #[staticmethod]
-    fn is_readonly(cfg: &PyDictConfig) -> PyResult<Option<bool>> {
-        let inner = cfg
-            .inner
-            .read()
-            .map_err(|e| PyRuntimeError::new_err(format!("Failed to lock DictConfig: {}", e)))?;
-        Ok(OmegaConf::is_readonly_dict(&inner))
+    #[pyo3(signature = (cfg, value))]
+    fn set_struct(py: Python<'_>, cfg: &Bound<'_, PyAny>, value: Option<bool>) -> PyResult<()> {
+        set_flag(py, cfg, "struct", value)
     }
 
-    /// Set the struct flag
     #[staticmethod]
-    fn set_struct(cfg: &mut PyDictConfig, value: Option<bool>) -> PyResult<()> {
-        let mut inner = cfg
-            .inner
-            .write()
-            .map_err(|e| PyRuntimeError::new_err(format!("Failed to lock DictConfig: {}", e)))?;
-        OmegaConf::set_struct_dict(&mut inner, value);
-        Ok(())
+    fn is_struct(py: Python<'_>, cfg: &Bound<'_, PyAny>) -> PyResult<Option<bool>> {
+        get_flag(py, cfg, "struct")
     }
 
-    /// Get the struct flag
+    /// Convert a config to plain dicts and lists.
     #[staticmethod]
-    fn is_struct(cfg: &PyDictConfig) -> PyResult<Option<bool>> {
-        let inner = cfg
-            .inner
-            .read()
-            .map_err(|e| PyRuntimeError::new_err(format!("Failed to lock DictConfig: {}", e)))?;
-        Ok(OmegaConf::is_struct_dict(&inner))
-    }
-
-    /// Convert a config to a Python dict
-    #[staticmethod]
-    #[pyo3(signature = (cfg, resolve=false, throw_on_missing=false))]
+    #[pyo3(signature = (cfg, *, resolve=false, throw_on_missing=false))]
     fn to_container(
-        py: Python,
-        cfg: &PyDictConfig,
+        py: Python<'_>,
+        cfg: &Bound<'_, PyAny>,
         resolve: bool,
         throw_on_missing: bool,
     ) -> PyResult<Py<PyAny>> {
-        let inner = cfg
-            .inner
-            .read()
-            .map_err(|e| PyRuntimeError::new_err(format!("Failed to lock DictConfig: {}", e)))?;
-        let container = OmegaConf::to_container_dict(&inner, resolve, throw_on_missing)
-            .map_err(|e| PyRuntimeError::new_err(format!("{}", e)))?;
-        rust_config_value_to_py(&RustConfigValue::Dict(container), py)
+        let (tree, id) = view_of(cfg)?;
+        let value = read(py, &tree, |cfg| {
+            cfg.to_container(id, resolve, throw_on_missing)
+                .map_err(to_py_err)
+        })?;
+        config_value_to_py(py, &value)
     }
 
-    /// Convert a config to YAML string
+    /// Dump a config as YAML.
     #[staticmethod]
-    #[pyo3(signature = (cfg, resolve=false, sort_keys=false))]
-    fn to_yaml(cfg: &PyDictConfig, resolve: bool, sort_keys: bool) -> PyResult<String> {
-        let inner = cfg
-            .inner
-            .read()
-            .map_err(|e| PyRuntimeError::new_err(format!("Failed to lock DictConfig: {}", e)))?;
-        OmegaConf::to_yaml_dict(&inner, resolve, sort_keys)
-            .map_err(|e| PyRuntimeError::new_err(format!("{}", e)))
-    }
-
-    /// Merge multiple configs
-    #[staticmethod]
-    #[pyo3(signature = (*configs))]
-    fn merge(configs: &Bound<pyo3::types::PyTuple>) -> PyResult<PyDictConfig> {
-        let mut dict_configs: Vec<DictConfig> = Vec::new();
-
-        for config in configs.iter() {
-            if let Ok(py_cfg) = config.extract::<PyRef<PyDictConfig>>() {
-                let inner = py_cfg.inner.read().map_err(|e| {
-                    PyRuntimeError::new_err(format!("Failed to lock DictConfig: {}", e))
-                })?;
-                // Clone the inner config
-                dict_configs.push((*inner).clone());
-            } else if let Ok(dict) = config.cast::<PyDict>() {
-                let mut map = HashMap::new();
-                for (key, value) in dict.iter() {
-                    let key_str: String = key.extract()?;
-                    let config_value = py_to_config_value(&value)?;
-                    map.insert(key_str, config_value);
-                }
-                dict_configs.push(OmegaConf::create_dict(map));
-            } else {
-                return Err(PyRuntimeError::new_err(format!(
-                    "Cannot merge type: {}",
-                    config.get_type().name()?
-                )));
-            }
-        }
-
-        let refs: Vec<&DictConfig> = dict_configs.iter().collect();
-        let merged = OmegaConf::merge_dicts(refs, lerna::omegaconf::ListMergeMode::Replace)
-            .map_err(|e| PyRuntimeError::new_err(format!("{}", e)))?;
-
-        Ok(PyDictConfig {
-            inner: Arc::new(RwLock::new(merged)),
+    #[pyo3(signature = (cfg, *, resolve=false, sort_keys=false))]
+    fn to_yaml(
+        py: Python<'_>,
+        cfg: &Bound<'_, PyAny>,
+        resolve: bool,
+        sort_keys: bool,
+    ) -> PyResult<String> {
+        let (tree, id) = view_of(cfg)?;
+        read(py, &tree, |cfg| {
+            cfg.to_yaml(id, resolve, sort_keys).map_err(to_py_err)
         })
     }
 
-    /// Check if an object is a config (DictConfig or ListConfig)
+    /// Merge configs, dicts or lists into a new config. Later ones take precedence.
     #[staticmethod]
-    fn is_config(obj: &Bound<PyAny>) -> bool {
+    #[pyo3(signature = (*configs))]
+    fn merge(py: Python<'_>, configs: &Bound<'_, PyTuple>) -> PyResult<Py<PyAny>> {
+        let configs: Vec<Config> = configs
+            .iter()
+            .map(|cfg| to_config(&cfg))
+            .collect::<PyResult<_>>()?;
+        let refs: Vec<&Config> = configs.iter().collect();
+        let merged = Config::merge(&refs, ListMergeMode::Replace).map_err(to_py_err)?;
+        new_config(py, merged)
+    }
+
+    #[staticmethod]
+    fn is_config(obj: &Bound<'_, PyAny>) -> bool {
         obj.is_instance_of::<PyDictConfig>() || obj.is_instance_of::<PyListConfig>()
     }
 
-    /// Check if an object is a DictConfig
     #[staticmethod]
-    fn is_dict(obj: &Bound<PyAny>) -> bool {
+    fn is_dict(obj: &Bound<'_, PyAny>) -> bool {
         obj.is_instance_of::<PyDictConfig>()
     }
 
-    /// Check if an object is a ListConfig
     #[staticmethod]
-    fn is_list(obj: &Bound<PyAny>) -> bool {
+    fn is_list(obj: &Bound<'_, PyAny>) -> bool {
         obj.is_instance_of::<PyListConfig>()
     }
 
-    /// Select a value using a dot-separated key path
+    /// Select a value by key path such as `a.b[0]`. Returns `default` if the path does
+    /// not exist or the value is missing.
     #[staticmethod]
-    #[pyo3(signature = (cfg, key, default=None, throw_on_missing=false))]
+    #[pyo3(signature = (cfg, key, *, default=None, throw_on_missing=false))]
     fn select(
-        py: Python,
-        cfg: &PyDictConfig,
+        py: Python<'_>,
+        cfg: &Bound<'_, PyAny>,
         key: &str,
-        default: Option<&Bound<PyAny>>,
+        default: Option<Py<PyAny>>,
         throw_on_missing: bool,
     ) -> PyResult<Py<PyAny>> {
-        let inner = cfg
-            .inner
-            .read()
-            .map_err(|e| PyRuntimeError::new_err(format!("Failed to lock DictConfig: {}", e)))?;
-
-        match OmegaConf::select_dict(&inner, key, throw_on_missing) {
-            Ok(Some(value)) => rust_config_value_to_py(&value, py),
-            Ok(None) => match default {
-                Some(d) => Ok(d.clone().unbind()),
-                None => Ok(py.None()),
-            },
-            Err(e) => Err(PyRuntimeError::new_err(format!("{}", e))),
-        }
+        let (tree, id) = view_of(cfg)?;
+        read(py, &tree, |cfg| {
+            let found = cfg
+                .select_node(id, key, throw_on_missing, false)
+                .map_err(to_py_err)?;
+            match found {
+                Some(Resolved::Node(node)) if cfg.is_missing(node) => {
+                    Ok(default.unwrap_or_else(|| py.None()))
+                }
+                Some(resolved) => resolved_to_py(py, &tree, cfg, resolved),
+                None => Ok(default.unwrap_or_else(|| py.None())),
+            }
+        })
     }
 
-    /// Update a value in a config
+    /// Set the value at a key path such as `a.b[0]`, creating dicts on the way.
     #[staticmethod]
-    #[pyo3(signature = (cfg, key, value=None))]
-    fn update(cfg: &mut PyDictConfig, key: &str, value: Option<&Bound<PyAny>>) -> PyResult<()> {
-        let config_value = match value {
-            Some(v) => py_to_config_value(v)?,
-            None => RustConfigValue::None,
+    #[pyo3(signature = (cfg, key, value=None, *, merge=true, force_add=false))]
+    fn update(
+        py: Python<'_>,
+        cfg: &Bound<'_, PyAny>,
+        key: &str,
+        value: Option<&Bound<'_, PyAny>>,
+        merge: bool,
+        force_add: bool,
+    ) -> PyResult<()> {
+        let (tree, id) = view_of(cfg)?;
+        let value = match value {
+            Some(value) => to_value(value)?,
+            None => ConfigValue::Null,
         };
-        let mut inner = cfg
-            .inner
-            .write()
-            .map_err(|e| PyRuntimeError::new_err(format!("Failed to lock DictConfig: {}", e)))?;
-        OmegaConf::update_dict(&mut inner, key, config_value)
-            .map_err(|e| PyRuntimeError::new_err(format!("{}", e)))
-    }
-
-    /// Resolve all interpolations in a config in-place
-    /// This replaces ${...} references with their actual values
-    #[staticmethod]
-    fn resolve(cfg: &mut PyDictConfig) -> PyResult<()> {
-        let mut inner = cfg
-            .inner
-            .write()
-            .map_err(|e| PyRuntimeError::new_err(format!("Failed to lock DictConfig: {}", e)))?;
-        OmegaConf::resolve_dict(&mut inner).map_err(|e| PyRuntimeError::new_err(format!("{}", e)))
-    }
-
-    /// Load a YAML file and return a DictConfig
-    #[staticmethod]
-    fn load(_py: Python, path: &str) -> PyResult<PyDictConfig> {
-        use std::path::Path;
-        let path = Path::new(path);
-        let dict_config =
-            OmegaConf::load(path).map_err(|e| PyRuntimeError::new_err(format!("{}", e)))?;
-
-        Ok(PyDictConfig {
-            inner: Arc::new(RwLock::new(dict_config)),
+        write(py, &tree, |cfg| {
+            cfg.update(id, key, &value, merge, force_add)
         })
     }
 
-    /// Create a DictConfig from YAML string
+    /// Replace the interpolations of a config with their values.
     #[staticmethod]
-    fn from_yaml(_py: Python, yaml: &str) -> PyResult<PyDictConfig> {
-        let dict_config =
-            OmegaConf::from_yaml(yaml).map_err(|e| PyRuntimeError::new_err(format!("{}", e)))?;
+    fn resolve(py: Python<'_>, cfg: &Bound<'_, PyAny>) -> PyResult<()> {
+        let (tree, id) = view_of(cfg)?;
+        write(py, &tree, |cfg| cfg.resolve(id))
+    }
 
-        Ok(PyDictConfig {
-            inner: Arc::new(RwLock::new(dict_config)),
-        })
+    /// Register a callable as the resolver behind `${name:arg1,arg2}`.
+    ///
+    /// The callable receives the arguments as plain values. Resolvers that take
+    /// `_parent_`, `_node_` or `_root_` are not supported.
+    #[staticmethod]
+    #[pyo3(signature = (name, resolver, *, replace=false, use_cache=false))]
+    fn register_new_resolver(
+        py: Python<'_>,
+        name: &str,
+        resolver: Py<PyAny>,
+        replace: bool,
+        use_cache: bool,
+    ) -> PyResult<()> {
+        let parameters = py
+            .import("inspect")?
+            .call_method1("signature", (&resolver,))?
+            .getattr("parameters")?;
+        for special in ["_parent_", "_node_", "_root_"] {
+            if parameters.contains(special)? {
+                return Err(PyNotImplementedError::new_err(format!(
+                    "resolver '{name}' takes '{special}', which is not supported"
+                )));
+            }
+        }
+        let call = move |args: &[ConfigValue]| -> PyResult<ConfigValue> {
+            Python::attach(|py| {
+                let args: Vec<Py<PyAny>> = args
+                    .iter()
+                    .map(|arg| config_value_to_py(py, arg))
+                    .collect::<PyResult<_>>()?;
+                let out = resolver.call1(py, PyTuple::new(py, args)?)?;
+                to_value(out.bind(py))
+            })
+        };
+        register_resolver(
+            name,
+            move |_, args| {
+                call(args).map(Resolved::Value).map_err(|error| {
+                    Python::attach(|py| {
+                        let kind = error
+                            .get_type(py)
+                            .name()
+                            .map_or_else(|_| "Exception".to_string(), |name| name.to_string());
+                        OmegaConfError::new(
+                            ErrorKind::InterpolationResolution,
+                            format!(
+                                "{kind} raised while resolving interpolation: {}",
+                                error.value(py)
+                            ),
+                        )
+                    })
+                })
+            },
+            replace,
+            use_cache,
+        )
+        .map_err(to_py_err)
+    }
+
+    #[staticmethod]
+    fn has_resolver(name: &str) -> bool {
+        has_resolver(name)
+    }
+
+    /// Remove a resolver. Returns whether it was registered.
+    #[staticmethod]
+    fn clear_resolver(name: &str) -> bool {
+        clear_resolver(name)
+    }
+
+    /// Remove every custom resolver and restore the built-in ones.
+    #[staticmethod]
+    fn clear_resolvers() {
+        clear_resolvers()
     }
 }
 
-/// Convert a Rust ConfigValue to a Python object
-fn rust_config_value_to_py(value: &RustConfigValue, py: Python) -> PyResult<Py<PyAny>> {
-    match value {
-        RustConfigValue::None => Ok(py.None()),
-        RustConfigValue::Missing => Ok("???".into_pyobject(py)?.into_any().unbind()),
-        RustConfigValue::Bool(b) => Ok((*b).into_pyobject(py)?.to_owned().into_any().unbind()),
-        RustConfigValue::Int(i) => Ok((*i).into_pyobject(py)?.to_owned().into_any().unbind()),
-        RustConfigValue::Float(f) => Ok((*f).into_pyobject(py)?.to_owned().into_any().unbind()),
-        RustConfigValue::String(s) => Ok(s.into_pyobject(py)?.into_any().unbind()),
-        RustConfigValue::Bytes(b) => Ok(b.clone().into_pyobject(py)?.into_any().unbind()),
-        RustConfigValue::Interpolation(s) => Ok(s.into_pyobject(py)?.into_any().unbind()),
-        RustConfigValue::List(items) => {
-            let list = PyList::empty(py);
-            for item in items {
-                list.append(rust_config_value_to_py(item, py)?)?;
-            }
-            Ok(list.into_any().unbind())
-        }
-        RustConfigValue::Dict(map) => {
-            let dict = PyDict::new(py);
-            for (key, value) in map {
-                dict.set_item(key, rust_config_value_to_py(value, py)?)?;
-            }
-            Ok(dict.into_any().unbind())
-        }
+/// The name of a dict key or the position of a list index, for a child lookup.
+fn item_name(cfg: &Bound<'_, PyAny>, key: &Bound<'_, PyAny>) -> PyResult<String> {
+    if cfg.is_instance_of::<PyListConfig>() {
+        let index: isize = key.extract()?;
+        let position = if index < 0 {
+            index + cfg.len()? as isize
+        } else {
+            index
+        };
+        return Ok(position.to_string());
     }
+    Ok(key_of(key)?.0)
+}
+
+fn get_flag(py: Python<'_>, cfg: &Bound<'_, PyAny>, name: &str) -> PyResult<Option<bool>> {
+    let (tree, id) = view_of(cfg)?;
+    read(py, &tree, |cfg| Ok(cfg.get_flag(id, name)))
+}
+
+fn set_flag(
+    py: Python<'_>,
+    cfg: &Bound<'_, PyAny>,
+    name: &str,
+    value: Option<bool>,
+) -> PyResult<()> {
+    let (tree, id) = view_of(cfg)?;
+    write(py, &tree, |cfg| {
+        cfg.set_flag(id, name, value);
+        Ok(())
+    })
 }

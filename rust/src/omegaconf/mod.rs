@@ -1,43 +1,31 @@
-// Copyright (c) Facebook, Inc. and its affiliates. All Rights Reserved
+// Copyright (c) Lerna Contributors. All Rights Reserved
 //! OmegaConf reimplementation in Rust
 //!
-//! This module provides a Rust implementation of OmegaConf's core functionality:
-//! - DictConfig and ListConfig containers
-//! - ValueNode types (AnyNode, StringNode, IntegerNode, etc.)
-//! - Interpolation resolution
-//! - Merging with type validation
-//! - Flags (struct, readonly)
-//! - MISSING value support
+//! A [`Config`] is a tree of typed nodes built from plain values or YAML. It supports
+//! what OmegaConf configs do:
+//! - missing values (`???`) and optional nodes
+//! - interpolations: `${a.b}`, `${.sibling}`, `"http://${host}:${port}"`
+//! - resolvers: `${oc.env:HOME}` and custom ones added with [`register_resolver`]
+//! - merging, with the struct and readonly flags
+//!
+//! Plain values go in and out as [`crate::config::ConfigValue`].
 
-pub mod base;
-pub mod dictconfig;
+pub mod config;
 pub mod errors;
 pub mod flags;
-pub mod listconfig;
-pub mod nodes;
-pub mod omegaconf;
+pub mod grammar;
+mod interpolation;
+pub mod merge;
+pub mod resolvers;
+mod text;
 
-pub use base::{
-    Box as OmegaBox, Container, ContainerMetadata, Metadata, Node, NodeContent, NodeType, NodeValue,
-};
-pub use dictconfig::DictConfig;
-pub use errors::{
-    KeyValidationError, MissingMandatoryValue, OmegaConfError, ReadonlyConfigError, ValidationError,
-};
+pub use config::{Config, NodeId, Resolved, Type, TypeSpec};
+pub use errors::{ErrorKind, OmegaConfError, Result};
 pub use flags::Flags;
-pub use listconfig::ListConfig;
-pub use nodes::{AnyNode, BooleanNode, FloatNode, IntegerNode, StringNode, ValueNode};
-pub use omegaconf::{ConfigValue, ListMergeMode, OmegaConf, SCMode};
+pub use merge::ListMergeMode;
+pub use resolvers::{
+    clear_resolver, clear_resolvers, has_resolver, register_resolver, ResolverContext,
+};
 
 /// The MISSING value marker
 pub const MISSING: &str = "???";
-
-/// Check if a value is the MISSING marker
-pub fn is_missing_literal(value: &str) -> bool {
-    value == MISSING
-}
-
-/// Check if a value is None
-pub fn is_none(value: Option<&str>) -> bool {
-    value.is_none()
-}

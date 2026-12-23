@@ -250,35 +250,276 @@ class TestValueTypes:
 class TestMissing:
     """Tests for MISSING value handling."""
 
-    def test_missing_string(self) -> None:
+    def test_missing_raises(self) -> None:
+        from lerna.lerna import MissingMandatoryValue
+
         cfg = DictConfig({"m": "???"})
-        # MISSING should be returned as the string "???"
-        assert cfg["m"] == "???"
+        with pytest.raises(MissingMandatoryValue, match="Missing mandatory value: m"):
+            _ = cfg["m"]
+        assert OmegaConf.is_missing(cfg, "m")
+        assert "m" not in cfg
+        assert cfg.get("m", "default") == "default"
+        assert OmegaConf.to_container(cfg) == {"m": "???"}
 
 
 class TestInterpolation:
-    """Tests for interpolation handling."""
+    """Tests for interpolation resolution."""
 
-    def test_interpolation_string(self) -> None:
+    def test_node_interpolation(self) -> None:
+        cfg = DictConfig({"other": 5, "ref": "${other}", "nested": {"up": "${..other}", "same": "${.up}"}})
+        assert cfg["ref"] == 5
+        assert cfg.nested.up == 5
+        assert cfg.nested.same == 5
+        assert OmegaConf.is_interpolation(cfg, "ref")
+        assert OmegaConf.to_container(cfg)["ref"] == "${other}"
+
+    def test_string_interpolation(self) -> None:
+        cfg = DictConfig({"host": "localhost", "port": 80, "url": "http://${host}:${port}/"})
+        assert cfg.url == "http://localhost:80/"
+
+    def test_interpolation_to_container_is_the_same_node(self) -> None:
+        cfg = DictConfig({"a": {"b": 1}, "ref": "${a}"})
+        cfg.ref.b = 2
+        assert cfg.a.b == 2
+
+    def test_missing_key(self) -> None:
+        from lerna.lerna import InterpolationKeyError, InterpolationResolutionError
+
         cfg = DictConfig({"ref": "${other}"})
-        # Interpolation should be preserved as the string
-        assert cfg["ref"] == "${other}"
+        with pytest.raises(InterpolationKeyError, match="Interpolation key 'other' not found"):
+            _ = cfg.ref
+        assert issubclass(InterpolationKeyError, InterpolationResolutionError)
+
+    def test_malformed_interpolation_is_rejected_on_assignment(self) -> None:
+        from lerna.lerna import GrammarParseError
+
+        with pytest.raises(GrammarParseError):
+            DictConfig({"ref": "${a"})
+
+
+class TestResolvers:
+    """Tests for built-in and custom resolvers."""
+
+    def test_env(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("LERNA_TEST_VAR", "value")
+        cfg = DictConfig({"a": "${oc.env:LERNA_TEST_VAR}", "b": "${oc.env:LERNA_TEST_UNSET,fallback}"})
+        assert cfg.a == "value"
+        assert cfg.b == "fallback"
+
+    def test_custom_resolver(self) -> None:
+        OmegaConf.register_new_resolver("test_rust.add", lambda *args: sum(args), replace=True)
+        try:
+            cfg = DictConfig({"a": 2, "total": "${test_rust.add:1,${a},3}", "text": "n=${test_rust.add:1,1}"})
+            assert cfg.total == 6
+            assert cfg.text == "n=2"
+        finally:
+            assert OmegaConf.clear_resolver("test_rust.add")
+        assert not OmegaConf.has_resolver("test_rust.add")
+
+    def test_resolver_receives_and_returns_containers(self) -> None:
+        seen = []
+
+        def resolver(value: Any) -> Any:
+            seen.append(value)
+            return {"items": value, "ref": "${a}"}
+
+        OmegaConf.register_new_resolver("test_rust.wrap", resolver, replace=True)
+        try:
+            cfg = DictConfig({"a": 1, "out": "${test_rust.wrap:[1, {x: two}]}"})
+            assert cfg.out["items"][1].x == "two"
+            assert cfg.out.ref == 1
+            assert seen[0] == [1, {"x": "two"}]
+        finally:
+            OmegaConf.clear_resolver("test_rust.wrap")
+
+    def test_register_twice_requires_replace(self) -> None:
+        OmegaConf.register_new_resolver("test_rust.twice", lambda: 1, replace=True)
+        try:
+            with pytest.raises(ValueError, match="already registered"):
+                OmegaConf.register_new_resolver("test_rust.twice", lambda: 2)
+        finally:
+            OmegaConf.clear_resolver("test_rust.twice")
+
+    def test_use_cache(self) -> None:
+        calls = []
+        OmegaConf.register_new_resolver("test_rust.cached", lambda x: calls.append(x) or len(calls), replace=True, use_cache=True)
+        try:
+            cfg = DictConfig({"a": "${test_rust.cached:x}", "b": "${test_rust.cached:x}", "c": "${test_rust.cached:y}"})
+            assert (cfg.a, cfg.b, cfg.a, cfg.c) == (1, 1, 1, 2)
+        finally:
+            OmegaConf.clear_resolver("test_rust.cached")
+
+    def test_resolver_error_names_the_exception(self) -> None:
+        from lerna.lerna import InterpolationResolutionError
+
+        def fail() -> None:
+            raise ZeroDivisionError("boom")
+
+        OmegaConf.register_new_resolver("test_rust.fail", fail, replace=True)
+        try:
+            cfg = DictConfig({"a": "${test_rust.fail:}"})
+            with pytest.raises(InterpolationResolutionError, match="ZeroDivisionError raised while resolving interpolation: boom"):
+                _ = cfg.a
+        finally:
+            OmegaConf.clear_resolver("test_rust.fail")
+
+    def test_unknown_resolver(self) -> None:
+        from lerna.lerna import UnsupportedInterpolationType
+
+        cfg = DictConfig({"a": "${test_rust.unknown:1}"})
+        with pytest.raises(UnsupportedInterpolationType):
+            _ = cfg.a
+
+    def test_special_parameters_are_not_supported(self) -> None:
+        with pytest.raises(NotImplementedError, match="_parent_"):
+            OmegaConf.register_new_resolver("test_rust.special", lambda x, _parent_: x)
+        assert not OmegaConf.has_resolver("test_rust.special")
 
 
 class TestResolve:
-    """Tests for OmegaConf.resolve() method."""
+    """Tests for OmegaConf.resolve()."""
 
     def test_resolve_simple_interpolation(self) -> None:
         cfg = DictConfig({"name": "Alice", "greeting": "${name}"})
         OmegaConf.resolve(cfg)
-        assert cfg["name"] == "Alice"
-        # After resolve, interpolation should be replaced with actual value
-        # Note: our simple implementation may not fully resolve yet
+        assert OmegaConf.to_container(cfg) == {"name": "Alice", "greeting": "Alice"}
+        assert not OmegaConf.is_interpolation(cfg, "greeting")
 
     def test_resolve_nested_dict(self) -> None:
         cfg = DictConfig({"db": {"host": "localhost", "url": "${db.host}:5432"}})
-        # Just verify no crash for now
         OmegaConf.resolve(cfg)
+        assert OmegaConf.to_container(cfg) == {"db": {"host": "localhost", "url": "localhost:5432"}}
+
+    def test_to_container_resolve(self) -> None:
+        cfg = DictConfig({"a": 1, "b": ["${a}", "x${a}"]})
+        assert OmegaConf.to_container(cfg, resolve=True) == {"a": 1, "b": [1, "x1"]}
+        assert OmegaConf.to_container(cfg) == {"a": 1, "b": ["${a}", "x${a}"]}
+
+
+class TestViews:
+    """A nested DictConfig or ListConfig is a view on its parent config."""
+
+    def test_attribute_access(self) -> None:
+        cfg = DictConfig({"a": {"b": {"c": 1}}})
+        assert cfg.a.b.c == 1
+        cfg.a.b.c = 2
+        cfg.a.new = [1, 2]
+        assert OmegaConf.to_container(cfg) == {"a": {"b": {"c": 2}, "new": [1, 2]}}
+        with pytest.raises(AttributeError):
+            _ = cfg.a.missing_key
+
+    def test_nested_view_changes_the_root(self) -> None:
+        cfg = OmegaConf.create({"items": [1, {"k": "v"}]})
+        items = cfg["items"]
+        items.append(3)
+        items[1].k = "changed"
+        assert cfg == {"items": [1, {"k": "changed"}, 3]}
+
+    def test_isinstance_container(self) -> None:
+        from lerna.lerna import Container
+
+        cfg = OmegaConf.create({"a": [1]})
+        assert isinstance(cfg, Container)
+        assert isinstance(cfg.a, Container)
+
+    def test_iteration(self) -> None:
+        cfg = OmegaConf.create({"b": 1, "a": [1, "${b}"]})
+        assert list(cfg) == ["b", "a"]
+        assert list(cfg.a) == [1, 1]
+        assert [(key, value) for key, value in cfg.items() if key == "b"] == [("b", 1)]
+
+    def test_non_string_keys(self) -> None:
+        cfg = OmegaConf.create({1: "one", "x": 2})
+        assert cfg[1] == "one"
+        assert list(cfg.keys()) == [1, "x"]
+        assert OmegaConf.to_container(cfg) == {1: "one", "x": 2}
+
+
+class TestMergeSelectUpdate:
+    def test_merge(self) -> None:
+        base = OmegaConf.create({"a": 1, "b": {"c": 2, "d": 3}, "l": [1, 2]})
+        merged = OmegaConf.merge(base, {"b": {"c": 20, "e": "???"}, "l": [3]}, {"a": "???"})
+        assert OmegaConf.to_container(merged) == {"a": 1, "b": {"c": 20, "d": 3, "e": "???"}, "l": [3]}
+        assert OmegaConf.to_container(base) == {"a": 1, "b": {"c": 2, "d": 3}, "l": [1, 2]}
+
+    def test_merge_dict_with_list_fails(self) -> None:
+        with pytest.raises(TypeError):
+            OmegaConf.merge({"a": 1}, [1])
+
+    def test_select(self) -> None:
+        cfg = OmegaConf.create({"a": {"b": [1, {"c": 2}]}, "m": "???", "i": "${a.b}"})
+        assert OmegaConf.select(cfg, "a.b[1].c") == 2
+        assert OmegaConf.select(cfg, "i[0]") == 1
+        assert OmegaConf.select(cfg, "a.nope") is None
+        assert OmegaConf.select(cfg, "a.nope", default="d") == "d"
+        assert OmegaConf.select(cfg, "m", default="d") == "d"
+        assert OmegaConf.select(cfg.a, "b[0]") == 1
+
+    def test_update(self) -> None:
+        cfg = OmegaConf.create({"a": {"b": 1}})
+        OmegaConf.update(cfg, "a.c.d", 2)
+        OmegaConf.update(cfg, "a", {"e": 3})
+        assert OmegaConf.to_container(cfg) == {"a": {"b": 1, "c": {"d": 2}, "e": 3}}
+        OmegaConf.update(cfg, "a", {"e": 3}, merge=False)
+        assert OmegaConf.to_container(cfg) == {"a": {"e": 3}}
+
+    def test_struct_mode(self) -> None:
+        cfg = OmegaConf.create({"a": {"b": 1}})
+        OmegaConf.set_struct(cfg, True)
+        cfg.a.b = 2
+        with pytest.raises(KeyError):
+            cfg.a["c"] = 3
+        with pytest.raises(KeyError):
+            OmegaConf.update(cfg, "a.c", 3)
+        OmegaConf.update(cfg, "a.c", 3, force_add=True)
+        assert OmegaConf.to_container(cfg) == {"a": {"b": 2, "c": 3}}
+
+    def test_readonly(self) -> None:
+        from lerna.lerna import ReadonlyConfigError
+
+        cfg = OmegaConf.create({"a": {"b": 1}, "l": [1]})
+        OmegaConf.set_readonly(cfg, True)
+        with pytest.raises(ReadonlyConfigError):
+            cfg.a.b = 2
+        with pytest.raises(ReadonlyConfigError):
+            cfg.l.append(2)
+        merged = OmegaConf.merge(cfg, {"a": {"b": 3}})
+        assert merged.a.b == 3
+        assert OmegaConf.is_readonly(merged)
+
+    def test_to_yaml(self) -> None:
+        cfg = OmegaConf.create({"b": {"y": 1, "x": "2"}, "a": [1, "???", "${b.y}"]})
+        assert OmegaConf.to_yaml(cfg) == "b:\n  y: 1\n  x: '2'\na:\n- 1\n- ???\n- ${b.y}\n"
+        assert OmegaConf.to_yaml(cfg, sort_keys=True).startswith("a:\n")
+
+
+class TestVanillaOmegaConf:
+    """Configs of the omegaconf package are accepted as input."""
+
+    def test_create_from_vanilla_config(self) -> None:
+        import omegaconf
+
+        vanilla = omegaconf.OmegaConf.create({"a": 1, "b": {"c": "${a}", "m": "???"}, "l": [1, {"x": 2}]})
+        cfg = OmegaConf.create(vanilla)
+        assert OmegaConf.is_dict(cfg)
+        assert cfg.b.c == 1
+        assert OmegaConf.is_missing(cfg.b, "m")
+        assert OmegaConf.to_container(cfg) == omegaconf.OmegaConf.to_container(vanilla)
+
+    def test_merge_and_assign_vanilla_config(self) -> None:
+        import omegaconf
+
+        vanilla = omegaconf.OmegaConf.create({"b": {"c": 2}})
+        cfg = OmegaConf.merge({"a": 1}, vanilla)
+        cfg.copy_of_b = vanilla.b
+        assert OmegaConf.to_container(cfg) == {"a": 1, "b": {"c": 2}, "copy_of_b": {"c": 2}}
+
+    def test_back_to_vanilla(self) -> None:
+        import omegaconf
+
+        cfg = OmegaConf.create({"a": 1, "b": "${a}"})
+        vanilla = omegaconf.OmegaConf.create(OmegaConf.to_container(cfg))
+        assert vanilla.b == 1
 
 
 class TestLoad:
@@ -316,13 +557,13 @@ db:
     def test_from_yaml_missing_value(self) -> None:
         yaml_str = "required: ???"
         cfg = OmegaConf.from_yaml(yaml_str)
-        assert cfg["required"] == "???"
+        assert OmegaConf.is_missing(cfg, "required")
 
     def test_from_yaml_interpolation(self) -> None:
         yaml_str = "name: Alice\ngreeting: ${name}"
         cfg = OmegaConf.from_yaml(yaml_str)
         assert cfg["name"] == "Alice"
-        assert cfg["greeting"] == "${name}"
+        assert cfg["greeting"] == "Alice"
 
 
 class TestFlags:
