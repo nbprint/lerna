@@ -16,6 +16,7 @@ crate-type = ["rlib"]
 [dependencies]
 serde = "1.0"
 serde_yaml = "0.9"
+indexmap = "2"
 rand = "0.10"
 
 [dev-dependencies]

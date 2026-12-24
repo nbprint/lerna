@@ -1,212 +1,69 @@
-// Copyright (c) Facebook, Inc. and its affiliates. All Rights Reserved
-//! Context managers for OmegaConf flag manipulation
-//!
-//! These provide Python context managers that temporarily change flags:
-//! - open_dict: Temporarily disable struct flag
-//! - read_write: Temporarily disable readonly flag
-//! - flag_override: Temporarily override any flag
+// Copyright (c) Lerna Contributors. All Rights Reserved
+//! Context managers that change the flags of a config for the length of a block.
 
-use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
+use pyo3::types::PyString;
 
-use lerna::omegaconf::Node;
-
-use super::dictconfig::PyDictConfig;
-
-/// Context manager that temporarily disables the struct flag
+/// Temporarily set flags on a config: `with flag_override(cfg, "struct", False): ...`
 ///
-/// Usage:
-///     with open_dict(cfg):
-///         cfg.new_key = "new_value"
-#[pyclass(name = "open_dict")]
-pub struct PyOpenDict {
-    config: Py<PyDictConfig>,
-    previous_struct: Option<bool>,
-}
-
-#[pymethods]
-impl PyOpenDict {
-    #[new]
-    fn new(config: Py<PyDictConfig>) -> Self {
-        Self {
-            config,
-            previous_struct: None,
-        }
-    }
-
-    fn __enter__<'py>(mut slf: PyRefMut<'py, Self>, py: Python<'py>) -> PyResult<Py<PyDictConfig>> {
-        // Get the current struct flag and set it to false in one scope
-        {
-            let config_ref = slf.config.bind(py);
-            let config = config_ref.borrow();
-
-            let mut inner = config.inner.write().map_err(|e| {
-                PyRuntimeError::new_err(format!("Failed to lock DictConfig: {}", e))
-            })?;
-
-            slf.previous_struct = inner.get_flag("struct");
-            inner.set_flag("struct", Some(false));
-        }
-
-        Ok(slf.config.clone_ref(py))
-    }
-
-    #[pyo3(signature = (_exc_type=None, _exc_val=None, _exc_tb=None))]
-    fn __exit__(
-        &mut self,
-        py: Python,
-        _exc_type: Option<&Bound<PyAny>>,
-        _exc_val: Option<&Bound<PyAny>>,
-        _exc_tb: Option<&Bound<PyAny>>,
-    ) -> PyResult<bool> {
-        // Restore the previous struct flag
-        let config_ref = self.config.bind(py);
-        let config = config_ref.borrow_mut();
-
-        let mut inner = config
-            .inner
-            .write()
-            .map_err(|e| PyRuntimeError::new_err(format!("Failed to lock DictConfig: {}", e)))?;
-
-        inner.set_flag("struct", self.previous_struct);
-
-        Ok(false) // Don't suppress exceptions
-    }
-}
-
-/// Context manager that temporarily disables the readonly flag
-///
-/// Usage:
-///     with read_write(cfg):
-///         cfg.key = "new_value"
-#[pyclass(name = "read_write")]
-pub struct PyReadWrite {
-    config: Py<PyDictConfig>,
-    previous_readonly: Option<bool>,
-}
-
-#[pymethods]
-impl PyReadWrite {
-    #[new]
-    fn new(config: Py<PyDictConfig>) -> Self {
-        Self {
-            config,
-            previous_readonly: None,
-        }
-    }
-
-    fn __enter__<'py>(mut slf: PyRefMut<'py, Self>, py: Python<'py>) -> PyResult<Py<PyDictConfig>> {
-        // Get the current readonly flag and set it to false in one scope
-        {
-            let config_ref = slf.config.bind(py);
-            let config = config_ref.borrow();
-
-            let mut inner = config.inner.write().map_err(|e| {
-                PyRuntimeError::new_err(format!("Failed to lock DictConfig: {}", e))
-            })?;
-
-            slf.previous_readonly = inner.get_flag("readonly");
-            inner.set_flag("readonly", Some(false));
-        }
-
-        Ok(slf.config.clone_ref(py))
-    }
-
-    #[pyo3(signature = (_exc_type=None, _exc_val=None, _exc_tb=None))]
-    fn __exit__(
-        &mut self,
-        py: Python,
-        _exc_type: Option<&Bound<PyAny>>,
-        _exc_val: Option<&Bound<PyAny>>,
-        _exc_tb: Option<&Bound<PyAny>>,
-    ) -> PyResult<bool> {
-        // Restore the previous readonly flag
-        let config_ref = self.config.bind(py);
-        let config = config_ref.borrow_mut();
-
-        let mut inner = config
-            .inner
-            .write()
-            .map_err(|e| PyRuntimeError::new_err(format!("Failed to lock DictConfig: {}", e)))?;
-
-        inner.set_flag("readonly", self.previous_readonly);
-
-        Ok(false) // Don't suppress exceptions
-    }
-}
-
-/// Context manager for overriding any flag temporarily
-///
-/// Usage:
-///     with flag_override(cfg, "struct", True):
-///         # cfg has struct=True here
+/// `names` is a flag name or a list of names, `values` a value or a list of values.
+/// The flags are restored on exit.
 #[pyclass(name = "flag_override")]
 pub struct PyFlagOverride {
-    config: Py<PyDictConfig>,
-    flag_name: String,
-    previous_value: Option<bool>,
+    config: Py<PyAny>,
+    flags: Vec<(String, Option<bool>)>,
+    previous: Vec<Option<bool>>,
+}
+
+impl PyFlagOverride {
+    pub fn single(config: Py<PyAny>, name: &str, value: Option<bool>) -> Self {
+        Self {
+            config,
+            flags: vec![(name.to_string(), value)],
+            previous: Vec::new(),
+        }
+    }
 }
 
 #[pymethods]
 impl PyFlagOverride {
     #[new]
     fn new(
-        config: Py<PyDictConfig>,
-        flag_name: String,
-        new_value: Option<bool>,
-        py: Python,
+        config: Py<PyAny>,
+        names: &Bound<'_, PyAny>,
+        values: &Bound<'_, PyAny>,
     ) -> PyResult<Self> {
-        // Get and store the current flag value
-        let config_ref = config.bind(py);
-        let config_borrow = config_ref.borrow();
-
-        let inner = config_borrow
-            .inner
-            .read()
-            .map_err(|e| PyRuntimeError::new_err(format!("Failed to lock DictConfig: {}", e)))?;
-
-        let previous_value = inner.get_flag(&flag_name);
-        drop(inner);
-        drop(config_borrow);
-
-        // Set the new value
-        let config_mut = config_ref.borrow_mut();
-        let mut inner = config_mut
-            .inner
-            .write()
-            .map_err(|e| PyRuntimeError::new_err(format!("Failed to lock DictConfig: {}", e)))?;
-        inner.set_flag(&flag_name, new_value);
-
+        let flags = if names.is_instance_of::<PyString>() {
+            vec![(names.extract()?, values.extract()?)]
+        } else {
+            let names: Vec<String> = names.extract()?;
+            let values: Vec<Option<bool>> = values.extract()?;
+            names.into_iter().zip(values).collect()
+        };
         Ok(Self {
             config,
-            flag_name,
-            previous_value,
+            flags,
+            previous: Vec::new(),
         })
     }
 
-    fn __enter__<'py>(slf: PyRef<'py, Self>, py: Python<'py>) -> Py<PyDictConfig> {
-        slf.config.clone_ref(py)
+    fn __enter__(&mut self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let config = self.config.bind(py);
+        self.previous.clear();
+        for (name, value) in &self.flags {
+            let previous = config.call_method1("_get_node_flag", (name,))?.extract()?;
+            self.previous.push(previous);
+            config.call_method1("_set_flag", (name, *value))?;
+        }
+        Ok(self.config.clone_ref(py))
     }
 
-    #[pyo3(signature = (_exc_type=None, _exc_val=None, _exc_tb=None))]
-    fn __exit__(
-        &mut self,
-        py: Python,
-        _exc_type: Option<&Bound<PyAny>>,
-        _exc_val: Option<&Bound<PyAny>>,
-        _exc_tb: Option<&Bound<PyAny>>,
-    ) -> PyResult<bool> {
-        // Restore the previous flag value
-        let config_ref = self.config.bind(py);
-        let config = config_ref.borrow_mut();
-
-        let mut inner = config
-            .inner
-            .write()
-            .map_err(|e| PyRuntimeError::new_err(format!("Failed to lock DictConfig: {}", e)))?;
-
-        inner.set_flag(&self.flag_name, self.previous_value);
-
-        Ok(false) // Don't suppress exceptions
+    #[pyo3(signature = (*_args))]
+    fn __exit__(&mut self, py: Python<'_>, _args: &Bound<'_, PyAny>) -> PyResult<bool> {
+        let config = self.config.bind(py);
+        for ((name, _), previous) in self.flags.iter().zip(self.previous.drain(..)) {
+            config.call_method1("_set_flag", (name, previous))?;
+        }
+        Ok(false)
     }
 }
