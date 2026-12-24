@@ -30,5 +30,5 @@ def my_app(cfg: DictConfig) -> str:
 
 
 if __name__ == "__main__":
-    with execution_whitelist("lerna.experimental.callbacks.*"):
+    with execution_whitelist("lerna.experimental.callbacks.PickleJobInfoCallback"):
         my_app()

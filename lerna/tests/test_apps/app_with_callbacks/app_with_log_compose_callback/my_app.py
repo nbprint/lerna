@@ -26,5 +26,5 @@ def my_app(cfg: Config) -> None:
 
 
 if __name__ == "__main__":
-    with execution_whitelist(["my_app.*", "lerna.experimental.callbacks.*"]):
+    with execution_whitelist(["my_app.*", "lerna.experimental.callbacks.LogComposeCallback"]):
         my_app()

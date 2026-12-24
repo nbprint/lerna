@@ -1,18 +1,30 @@
 # Copyright (c) Facebook, Inc. and its affiliates. All Rights Reserved
+import _threading_local
 import asyncio
+import builtins
+import contextlib
 import copy
+import functools
+import operator
+import os
 import pickle
 import re
+import sys
+import warnings
 from collections.abc import Callable
 from dataclasses import dataclass
 from functools import partial
 from textwrap import dedent
-from typing import Any
+from typing import Any, cast
+from unittest.mock import NonCallableMock
 
 from omegaconf import MISSING, AnyNode, DictConfig, ListConfig, MissingMandatoryValue, OmegaConf
-from pytest import fixture, mark, param, raises
+from pytest import MonkeyPatch, fixture, mark, param, raises, skip, warns
 
 import lerna
+from lerna._internal import execution_policy
+from lerna._internal.instantiate import _instantiate2
+from lerna._internal.instantiate._instantiate2 import _resolve_target
 from lerna.errors import InstantiationException
 from lerna.test_utils.test_utils import assert_multiline_regex_search
 from lerna.tests.instantiate import (
@@ -1579,11 +1591,936 @@ def test_execution_whitelist_can_explicitly_allow_blacklisted_targets(instantiat
     assert type(result).__qualname__ == "Quitter"
 
 
-@mark.parametrize("target", ["builtins.exec", "builtins.eval"])
-def test_execution_targets_cannot_be_whitelisted(instantiate_func: Any, target: str) -> None:
-    cfg = OmegaConf.create({"foo": {"_target_": target, "_args_": ["1+2"]}})
-    with raises(InstantiationException, match="cannot be authorized"):
-        instantiate_func(cfg, _execution_whitelist_=target)
+operator_attrgetter = operator.attrgetter
+operator_methodcaller = operator.methodcaller
+
+
+class ItemOperationProbe:
+    item_accessed = False
+    item_deleted = False
+    item_set = False
+    membership_checked = False
+
+    def __getitem__(self, key: str) -> int:
+        type(self).item_accessed = True
+        return 10
+
+    def __setitem__(self, key: str, value: int) -> None:
+        type(self).item_set = True
+
+    def __delitem__(self, key: str) -> None:
+        type(self).item_deleted = True
+
+    def __contains__(self, item: object) -> bool:
+        type(self).membership_checked = True
+        return False
+
+
+def config_with_objects(value: Any) -> Any:
+    return OmegaConf.structured(value, flags={"allow_objects": True})
+
+
+@mark.parametrize(
+    "execution_whitelist",
+    [
+        "*",
+        "*.*",
+        "tests.*.AClass",
+        "os.*",
+        "collections.abc.*",
+        "_operator.*",
+        "functools.*",
+        "lerna.*",
+        "hydra.*",
+        "hydra.utils.*",
+        "lerna.utils.*",
+    ],
+)
+def test_execution_whitelist_rejects_broad_wildcards(instantiate_func: Any, execution_whitelist: str) -> None:
+    cfg = {"_target_": "lerna.tests.instantiate.AClass", "a": 10}
+    with raises(
+        InstantiationException,
+        match="Invalid _execution_whitelist_ entry",
+    ):
+        instantiate_func(cfg, _execution_whitelist_=execution_whitelist)
+
+
+@mark.parametrize(("target", "expected"), [("builtins.eval", 42), ("builtins.exec", None)])
+def test_explicit_execution_authorization_accepts_expression_argument(target: str, expected: Any) -> None:
+    assert (
+        _instantiate2.instantiate(
+            {"_target_": target, "_args_": ["40 + 2"]},
+            _execution_whitelist_=target,
+        )
+        == expected
+    )
+
+
+@mark.parametrize("name", ["putenv", "unsetenv"])
+def test_process_environment_functions_require_authorization(name: str) -> None:
+    for target in (f"os.{name}", f"{getattr(os, name).__module__}.{name}"):
+        with raises(InstantiationException, match="blacklisted"):
+            _resolve_target(target, "", None)
+        assert callable(_resolve_target(target, "", (target,)))
+
+
+@mark.parametrize(
+    ("method_name", "args"),
+    [
+        ("__delitem__", ["EXISTING"]),
+        ("__ior__", [{"NEW": "value"}]),
+        ("__setitem__", ["NEW", "value"]),
+        ("clear", []),
+        ("pop", ["EXISTING"]),
+        ("popitem", []),
+        ("setdefault", ["NEW", "value"]),
+        ("update", [{"NEW": "value"}]),
+    ],
+)
+def test_os_environ_mutation_is_blocked_in_legacy_mode(monkeypatch: MonkeyPatch, method_name: str, args: list[Any]) -> None:
+    data = {b"EXISTING": b"value"}
+    environ = cast(Any, os._Environ)(data, os.fsencode, os.fsdecode, os.fsencode, os.fsdecode)
+    monkeypatch.setattr(sys.modules[__name__], "environment_probe", environ, raising=False)
+    monkeypatch.setattr(os, "putenv", lambda _key, _value: None)
+    monkeypatch.setattr(os, "unsetenv", lambda _key: None)
+    target = f"{__name__}.environment_probe.{method_name}"
+
+    with raises(InstantiationException, match="cannot modify the process environment"):
+        _instantiate2.instantiate(
+            {"_target_": target, "_args_": args},
+            _execution_whitelist_=None,
+        )
+
+    assert data == {b"EXISTING": b"value"}
+
+
+def test_os_environ_call_wrapper_mutation_is_blocked_in_legacy_mode(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    data: dict[bytes, bytes] = {}
+    environ = cast(Any, os._Environ)(data, os.fsencode, os.fsdecode, os.fsencode, os.fsdecode)
+    monkeypatch.setattr(sys.modules[__name__], "environment_probe", environ, raising=False)
+    monkeypatch.setattr(os, "putenv", lambda _key, _value: None)
+    target = f"{__name__}.environment_probe.__setitem__.__call__"
+
+    with raises(InstantiationException, match="cannot modify the process environment"):
+        _instantiate2.instantiate(
+            {"_target_": target, "_args_": ["NEW", "tampered"]},
+            _execution_whitelist_=None,
+        )
+
+    assert data == {}
+
+
+@mark.parametrize("as_partial", [False, True])
+def test_os_environ_keyword_receiver_mutation_is_blocked_in_legacy_mode(monkeypatch: MonkeyPatch, as_partial: bool) -> None:
+    data: dict[bytes, bytes] = {}
+    environ = cast(Any, os._Environ)(data, os.fsencode, os.fsdecode, os.fsencode, os.fsdecode)
+    monkeypatch.setattr(sys.modules[__name__], "environment_probe", environ, raising=False)
+    monkeypatch.setattr(os, "putenv", lambda _key, _value: None)
+    target = "os._Environ.__setitem__"
+    probe_path = f"{__name__}.environment_probe"
+    config = {
+        "_target_": target,
+        "_partial_": as_partial,
+        "self": {"_target_": "lerna.utils.get_object", "path": probe_path},
+        "key": "NEW",
+        "value": "tampered",
+    }
+
+    with raises(InstantiationException, match="cannot modify the process environment"):
+        _instantiate2.instantiate(
+            config,
+            _execution_whitelist_=None,
+        )
+
+    assert data == {}
+
+
+@mark.parametrize(
+    ("target", "args"),
+    [
+        (os.environ.__init__, ({}, os.fsencode, os.fsdecode, os.fsencode, os.fsdecode)),
+        (os.environ.__setattr__, ("_data", cast(Any, os.environ)._data)),
+        (cast(Any, os.environ)._data.update, ({b"NEW": b"value"},)),
+        (setattr, (os.environ, "encodekey", str)),
+    ],
+)
+def test_os_environ_indirect_mutation_is_blocked_in_legacy_mode(target: Callable[..., Any], args: tuple[Any, ...]) -> None:
+    with raises(InstantiationException, match="cannot modify the process environment"):
+        execution_policy._authorize_target_invocation(target, args, {}, "", None)
+
+
+@mark.parametrize(
+    "target",
+    [
+        "builtins.filter",
+        "itertools.dropwhile",
+        "itertools.filterfalse",
+        "itertools.takewhile",
+    ],
+)
+def test_lazy_callback_targets_require_authorization(target: str) -> None:
+    assert target in execution_policy.CALLBACK_DISPATCH_TARGETS
+    assert callable(_resolve_target(target, "", (target,)))
+    with raises(InstantiationException, match="blacklisted"):
+        _resolve_target(target, "", None)
+
+
+def test_two_argument_iter_can_be_explicitly_authorized() -> None:
+    calls: list[str] = []
+
+    def callback() -> int:
+        calls.append("called")
+        return 1
+
+    cfg = {"_target_": "builtins.iter", "_args_": [callback, 2]}
+    with raises(InstantiationException, match="two-argument callback form"):
+        _instantiate2.instantiate(config_with_objects(cfg))
+    result = _instantiate2.instantiate(config_with_objects(cfg), _execution_whitelist_="builtins.iter")
+    assert calls == []
+    assert next(result) == 1
+    assert calls == ["called"]
+
+
+def test_property_get_target_cannot_be_whitelisted() -> None:
+    calls: list[str] = []
+
+    class Receiver:
+        pass
+
+    def getter(_: Receiver) -> int:
+        calls.append("called")
+        return 42
+
+    cfg = {
+        "_target_": "builtins.property.__get__",
+        "_args_": [property(getter), Receiver(), Receiver],
+    }
+    with raises(
+        InstantiationException,
+        match=r"Target 'builtins\.property\.__get__'.*cannot be authorized",
+    ):
+        _instantiate2.instantiate(config_with_objects(cfg), _execution_whitelist_="builtins.property.__get__")
+
+    assert calls == []
+
+
+@mark.parametrize(
+    ("target", "canonical_target"),
+    [
+        ("abc.abstractmethod", "abc.abstractmethod"),
+        ("abc.abstractclassmethod", "builtins.classmethod"),
+        ("abc.abstractclassmethod.__init__", "builtins.classmethod"),
+        ("abc.abstractproperty", "builtins.property"),
+        ("abc.abstractproperty.__init__", "builtins.property"),
+        ("abc.abstractstaticmethod", "builtins.staticmethod"),
+        ("abc.abstractstaticmethod.__init__", "builtins.staticmethod"),
+        ("builtins.property", "builtins.property"),
+        ("builtins.property.__init__", "builtins.property"),
+        ("builtins.property.__new__", "builtins.property"),
+        ("builtins.property.deleter", "builtins.property"),
+        ("builtins.property.getter", "builtins.property"),
+        ("builtins.property.setter", "builtins.property"),
+        ("enum.DynamicClassAttribute", "builtins.property"),
+        ("enum.DynamicClassAttribute.__get__", "builtins.property"),
+        ("enum.property", "builtins.property"),
+        ("enum.property.__get__", "builtins.property"),
+        ("functools.cached_property", "functools.cached_property"),
+        ("functools.cached_property.__get__", "functools.cached_property"),
+        ("functools.cached_property.__init__", "functools.cached_property"),
+        ("types.DynamicClassAttribute", "builtins.property"),
+        ("types.DynamicClassAttribute.__get__", "builtins.property"),
+        ("types.DynamicClassAttribute.getter", "builtins.property"),
+    ],
+)
+def test_descriptor_callback_wrappers_follow_state_access_policy(target: str, canonical_target: str) -> None:
+    if sys.version_info < (3, 11) and target.startswith("enum.property"):
+        skip("enum.property requires Python 3.11")
+
+    if canonical_target == "abc.abstractmethod":
+        with raises(InstantiationException, match="cannot be authorized"):
+            _resolve_target(target, "", (target,))
+    else:
+        assert callable(_resolve_target(target, "", (target, canonical_target)))
+
+
+@mark.parametrize(
+    ("target", "canonical_target"),
+    [
+        ("builtins.map.__new__", "builtins.map"),
+        ("builtins.map.__call__", "builtins.map"),
+        ("builtins.classmethod.__new__", "builtins.classmethod"),
+        ("builtins.classmethod.__get__", "builtins.classmethod"),
+        ("builtins.staticmethod.__new__", "builtins.staticmethod"),
+        ("builtins.type.__new__.__call__", "builtins.type.__new__"),
+        (
+            "concurrent.futures.Executor.map",
+            "concurrent.futures._base.Executor.map",
+        ),
+        (
+            "concurrent.futures.ThreadPoolExecutor.submit",
+            "concurrent.futures.thread.ThreadPoolExecutor.submit",
+        ),
+        (
+            "concurrent.futures.ProcessPoolExecutor.submit",
+            "concurrent.futures.process.ProcessPoolExecutor.submit",
+        ),
+        (
+            "contextlib._GeneratorContextManager.__call__",
+            "contextlib.ContextDecorator.__call__",
+        ),
+        (
+            "contextlib._AsyncGeneratorContextManager.__call__",
+            "contextlib.AsyncContextDecorator.__call__",
+        ),
+        ("functools.reduce.__call__", "_functools.reduce"),
+        ("functools.partialmethod.__call__", "functools.partialmethod"),
+        (
+            "functools.singledispatchmethod.__get__.__call__",
+            "functools.singledispatchmethod.__get__",
+        ),
+        ("types.MethodType.__new__", "types.MethodType"),
+        ("types.FunctionType.__new__", "types.FunctionType"),
+        ("types.LambdaType", "types.FunctionType"),
+        (
+            "builtins.dict.get.__get__",
+            "types.MethodDescriptorType.__get__",
+        ),
+        (
+            "builtins.object.__getattribute__.__get__",
+            "types.WrapperDescriptorType.__get__",
+        ),
+        (
+            "types.GetSetDescriptorType.__get__",
+            "builtins.getset_descriptor.__get__",
+        ),
+        (
+            "types.MemberDescriptorType.__get__",
+            "builtins.member_descriptor.__get__",
+        ),
+        (
+            "multiprocessing.pool.ThreadPool.apply_async",
+            "multiprocessing.pool.Pool.apply_async",
+        ),
+        (
+            "multiprocessing.pool.ThreadPool.starmap_async",
+            "multiprocessing.pool.Pool.starmap_async",
+        ),
+        ("itertools.accumulate.__new__", "itertools.accumulate"),
+        ("itertools.groupby.__new__", "itertools.groupby"),
+        ("itertools.starmap.__new__", "itertools.starmap"),
+    ],
+)
+def test_callable_dispatch_aliases_follow_state_access_policy(target: str, canonical_target: str) -> None:
+    if canonical_target in {
+        "abc.abstractmethod",
+        "builtins.getset_descriptor.__get__",
+        "builtins.member_descriptor.__get__",
+        "types.ClassMethodDescriptorType.__get__",
+        "types.FunctionType.__get__",
+        "types.MethodDescriptorType.__get__",
+        "types.WrapperDescriptorType.__get__",
+    }:
+        with raises(InstantiationException, match="cannot be authorized"):
+            _resolve_target(target, "", (target, canonical_target))
+    else:
+        assert callable(_resolve_target(target, "", (target, canonical_target)))
+
+
+@mark.parametrize(
+    "target",
+    [
+        "operator.call",
+        "operator.contains",
+        "operator.delitem",
+        "operator.attrgetter",
+        "operator.getitem",
+        "operator.itemgetter",
+        "operator.methodcaller",
+        "operator.setitem",
+        "_operator.call",
+        "_operator.contains",
+        "_operator.delitem",
+        "_operator.attrgetter",
+        "_operator.getitem",
+        "_operator.itemgetter",
+        "_operator.methodcaller",
+        "_operator.setitem",
+    ],
+)
+def test_execution_whitelist_operator_dispatch_preserves_state_restrictions(
+    target: str,
+) -> None:
+    if sys.version_info < (3, 11) and target.endswith(".call"):
+        skip("operator.call requires Python 3.11")
+
+    if target in {
+        "operator.attrgetter",
+        "operator.getitem",
+        "operator.itemgetter",
+        "operator.methodcaller",
+        "_operator.attrgetter",
+        "_operator.getitem",
+        "_operator.itemgetter",
+        "_operator.methodcaller",
+    }:
+        with raises(InstantiationException, match="cannot be authorized"):
+            _resolve_target(target, "", (target,))
+    else:
+        assert callable(_resolve_target(target, "", (target,)))
+
+
+@mark.parametrize("target", ["operator.methodcaller.__new__", "operator.methodcaller.__new__.__call__", f"{__name__}.operator_methodcaller.__new__"])
+def test_execution_whitelist_cannot_authorize_methodcaller_constructor(target: str) -> None:
+    with raises(
+        InstantiationException,
+        match=r"Target 'operator\.methodcaller'.*cannot be authorized",
+    ):
+        _instantiate2.instantiate({"_target_": target}, _execution_whitelist_=target)
+
+
+@mark.parametrize("target", ["operator.attrgetter.__new__", "operator.attrgetter.__new__.__call__", f"{__name__}.operator_attrgetter.__new__"])
+def test_execution_whitelist_cannot_authorize_attrgetter_constructor(target: str) -> None:
+    with raises(
+        InstantiationException,
+        match=r"Target 'operator\.attrgetter'.*cannot be authorized",
+    ):
+        _instantiate2.instantiate({"_target_": target}, _execution_whitelist_=target)
+
+
+@mark.parametrize(
+    ("target", "args", "marker"),
+    [
+        ("operator.getitem", ["payload"], "item_accessed"),
+        ("_operator.getitem", ["payload"], "item_accessed"),
+        ("operator.setitem", ["payload", 20], "item_set"),
+        ("_operator.setitem", ["payload", 20], "item_set"),
+        ("operator.delitem", ["payload"], "item_deleted"),
+        ("_operator.delitem", ["payload"], "item_deleted"),
+        ("operator.contains", ["payload"], "membership_checked"),
+        ("_operator.contains", ["payload"], "membership_checked"),
+    ],
+)
+def test_execution_whitelist_item_dispatch_preserves_state_restrictions(target: str, args: list[Any], marker: str) -> None:
+    probe_target = f"{__name__}.ItemOperationProbe"
+    setattr(ItemOperationProbe, marker, False)
+    cfg = {"_target_": target, "_args_": [{"_target_": probe_target}, *args]}
+    if target in {"operator.getitem", "_operator.getitem"}:
+        with raises(InstantiationException, match="cannot be authorized"):
+            _instantiate2.instantiate(cfg, _execution_whitelist_=[target, probe_target])
+        assert not getattr(ItemOperationProbe, marker)
+    else:
+        _instantiate2.instantiate(cfg, _execution_whitelist_=[target, probe_target])
+        assert getattr(ItemOperationProbe, marker)
+
+
+def test_getattr_map_dispatch_chain_is_rejected() -> None:
+    cfg = {
+        "_target_": "builtins.list",
+        "_args_": [
+            {
+                "_target_": "builtins.map",
+                "_args_": [
+                    {
+                        "_target_": "builtins.getattr",
+                        "_args_": [
+                            {"_target_": "timeit.Timer", "stmt": "40 + 2"},
+                            "timeit",
+                        ],
+                    },
+                    [1],
+                ],
+            }
+        ],
+    }
+
+    with raises(
+        InstantiationException,
+        match=r"Target 'builtins\.getattr'.*cannot be authorized",
+    ):
+        _instantiate2.instantiate(
+            cfg,
+            _execution_whitelist_=[
+                "builtins.getattr",
+                "builtins.list",
+                "builtins.map",
+                "timeit.Timer",
+            ],
+        )
+
+
+@mark.parametrize("target", ["functools.partial", f"{__name__}.partial"])
+def test_execution_whitelist_authorizes_functools_partial_and_effective_callable(target: str) -> None:
+    cfg = {"_target_": target, "_args_": [pow], "exp": 2}
+
+    with warns(UserWarning, match=r"Using '_target_: functools\.partial'"):
+        factory = _instantiate2.instantiate(
+            config_with_objects(cfg),
+            _execution_whitelist_=[target, "builtins.pow"],
+        )
+
+    assert factory(3) == 9
+
+
+@mark.parametrize("target", ["functools.partial.__new__", f"{__name__}.partial.__new__"])
+def test_execution_whitelist_authorizes_functools_partial_constructor(target: str) -> None:
+    cfg = {"_target_": target, "_args_": [partial, pow], "exp": 2}
+
+    with warns(UserWarning, match=r"Using '_target_: functools\.partial'"):
+        factory = _instantiate2.instantiate(
+            config_with_objects(cfg),
+            _execution_whitelist_=[target, "builtins.pow"],
+        )
+
+    assert factory(3) == 9
+
+
+def test_callable_result_from_any_target_requires_authorization() -> None:
+    cfg = {
+        "_target_": "builtins.dict.get",
+        "_args_": [{"eval": eval}, "eval"],
+        "_convert_": "all",
+    }
+
+    with raises(
+        InstantiationException,
+        match=r"Target 'builtins\.eval'.*not in the Hydra execution whitelist",
+    ):
+        _instantiate2.instantiate(config_with_objects(cfg), _execution_whitelist_="builtins.dict.get")
+
+
+def test_callable_result_cannot_return_environment_mutator_in_legacy_mode() -> None:
+    cfg = {
+        "_target_": "builtins.getattr",
+        "_args_": [
+            {"_target_": "lerna.utils.get_object", "path": "os.environ"},
+            "update",
+        ],
+    }
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        with raises(InstantiationException, match="cannot modify the process environment"):
+            _instantiate2.instantiate(cfg)
+
+
+def test_native_partial_authorizes_callable_result_when_invoked() -> None:
+    deferred = _instantiate2.instantiate(
+        config_with_objects(
+            {
+                "_target_": "builtins.dict.get",
+                "_partial_": True,
+                "_args_": [{"pow": pow, "eval": eval}],
+                "_convert_": "all",
+            }
+        ),
+        _execution_whitelist_=["builtins.dict.get", "builtins.pow"],
+    )
+
+    assert isinstance(deferred, partial)
+    assert deferred("pow") is pow
+    with raises(
+        InstantiationException,
+        match=r"Target 'builtins\.eval'.*not in the Hydra execution whitelist",
+    ):
+        deferred("eval")
+
+
+def test_direct_functools_partial_authorizes_result_when_invoked() -> None:
+    cfg = {
+        "_target_": "functools.partial",
+        "_args_": [dict.get, {"pow": pow, "eval": eval}],
+        "_convert_": "all",
+    }
+    with warns(UserWarning, match=r"Using '_target_: functools\.partial'"):
+        factory = _instantiate2.instantiate(
+            config_with_objects(cfg),
+            _execution_whitelist_=[
+                "functools.partial",
+                "builtins.dict.get",
+                "builtins.pow",
+            ],
+        )
+
+    assert factory("pow") is pow
+    with raises(
+        InstantiationException,
+        match=r"Target 'builtins\.eval'.*not in the Hydra execution whitelist",
+    ):
+        factory("eval")
+
+
+def test_native_partial_mediates_partial_result_when_invoked() -> None:
+    cfg = {
+        "_target_": "functools.partial",
+        "_partial_": True,
+        "_args_": [dict.get, {"pow": pow, "eval": eval}],
+        "_convert_": "all",
+    }
+    with warns(UserWarning, match=r"Using '_target_: functools\.partial'"):
+        outer = _instantiate2.instantiate(
+            config_with_objects(cfg),
+            _execution_whitelist_=[
+                "functools.partial",
+                "builtins.dict.get",
+                "builtins.pow",
+            ],
+        )
+
+    inner = outer()
+    assert isinstance(inner, partial)
+    assert inner("pow") is pow
+    with raises(
+        InstantiationException,
+        match=r"Target 'builtins\.eval'.*not in the Hydra execution whitelist",
+    ):
+        inner("eval")
+
+
+def test_partial_discovery_target_reauthorizes_runtime_override() -> None:
+    deferred = _instantiate2.instantiate(
+        {
+            "_target_": "lerna.utils.get_object",
+            "_partial_": True,
+            "path": "builtins.pow",
+        },
+        _execution_whitelist_=["lerna.utils.get_object", "builtins.pow"],
+    )
+
+    assert deferred() is pow
+    with raises(
+        InstantiationException,
+        match=r"Target 'builtins\.eval'.*not in the Hydra execution whitelist",
+    ):
+        deferred(path="builtins.eval")
+
+
+@mark.parametrize("target", ["builtins.type", "abc.ABCMeta"])
+def test_dynamic_type_construction_is_not_allowed_in_legacy_mode(target: str) -> None:
+    cfg = {
+        "_target_": target,
+        "_args_": ["Selector", [], {"__call__": dict.get}],
+        "_convert_": "all",
+    }
+
+    with raises(
+        InstantiationException,
+        match="cannot be used for dynamic class construction",
+    ):
+        _instantiate2.instantiate(config_with_objects(cfg), _execution_whitelist_=None)
+
+
+def test_partial_type_reauthorizes_runtime_arguments() -> None:
+    deferred = _instantiate2.instantiate(
+        {"_target_": "builtins.type", "_partial_": True},
+        _execution_whitelist_=["builtins.type", "builtins.int", f"{__name__}.Selector"],
+    )
+    assert deferred(10) is int
+    assert deferred("Selector", (), {"__module__": __name__}).__name__ == "Selector"
+
+
+def test_resolved_partial_target_cannot_bypass_dynamic_type_guard_in_legacy_mode() -> None:
+    initialized_subclasses: list[type] = []
+
+    class Base:
+        def __init_subclass__(cls) -> None:
+            initialized_subclasses.append(cls)
+
+    target = partial(type, "Selector", (Base,), {})
+    with raises(
+        InstantiationException,
+        match="cannot be used for dynamic class construction",
+    ):
+        _instantiate2.instantiate(
+            config_with_objects({"_target_": target}),
+            _execution_whitelist_=None,
+        )
+
+    assert initialized_subclasses == []
+
+
+def test_resolved_partial_target_cannot_bypass_mock_parameter_guard_in_legacy_mode() -> None:
+    target = partial(NonCallableMock, wraps={})
+    with raises(
+        InstantiationException,
+        match="cannot configure callable attributes",
+    ):
+        _instantiate2.instantiate(
+            config_with_objects({"_target_": target}),
+            _execution_whitelist_=None,
+        )
+
+
+@mark.skipif(
+    not hasattr(functools, "Placeholder"),
+    reason="functools.Placeholder requires Python 3.14",
+)
+def test_resolved_partial_target_substitutes_placeholder_before_guard_in_legacy_mode() -> None:
+    initialized_subclasses: list[type] = []
+
+    class Base:
+        def __init_subclass__(cls) -> None:
+            initialized_subclasses.append(cls)
+
+    placeholder = functools.Placeholder
+    target = partial(type, placeholder, (Base,), {})
+    with raises(
+        InstantiationException,
+        match="cannot be used for dynamic class construction",
+    ):
+        _instantiate2.instantiate(
+            config_with_objects({"_target_": target, "_args_": ["Selector"]}),
+            _execution_whitelist_=None,
+        )
+
+    assert initialized_subclasses == []
+
+
+def test_metaclass_constructor_method_is_not_allowed_in_legacy_mode() -> None:
+    with raises(
+        InstantiationException,
+        match="cannot be used for dynamic class construction",
+    ):
+        _instantiate2.instantiate(
+            {"_target_": "abc.ABCMeta.__new__"},
+            _execution_whitelist_=None,
+        )
+
+
+@mark.parametrize(
+    "unsafe_kwargs",
+    [
+        {"child": dict.get},
+        {"child.side_effect": dict.get},
+        {"wraps": {}},
+    ],
+)
+def test_non_callable_mock_cannot_configure_callable_children_in_legacy_mode(
+    unsafe_kwargs: dict[str, Any],
+) -> None:
+    target = "unittest.mock.NonCallableMock"
+    cfg = {"_target_": target, **unsafe_kwargs}
+    with raises(
+        InstantiationException,
+        match="cannot configure callable attributes",
+    ):
+        _instantiate2.instantiate(config_with_objects(cfg), _execution_whitelist_=None)
+
+
+def test_non_callable_mock_rejects_positional_wraps_in_legacy_mode() -> None:
+    target = "unittest.mock.NonCallableMock"
+    cfg = {"_target_": target, "_args_": [None, {}]}
+    with raises(
+        InstantiationException,
+        match="cannot configure callable attributes",
+    ):
+        _instantiate2.instantiate(cfg, _execution_whitelist_=None)
+
+
+def test_partial_non_callable_mock_reauthorizes_runtime_configuration() -> None:
+    target = "unittest.mock.NonCallableMock"
+    deferred = _instantiate2.instantiate({"_target_": target, "_partial_": True}, _execution_whitelist_=target)
+    assert not callable(deferred(name="inert"))
+    result = deferred(**{"child.side_effect": dict.get})
+    assert result.child.side_effect is dict.get
+    assert not callable(deferred(None, {}))
+
+
+def test_context_decorator_cannot_hide_deferred_callable_selection() -> None:
+    context_manager = _threading_local._patch(_threading_local.local())
+    wrapper = contextlib.ContextDecorator.__call__(context_manager, dict.get)
+    assert wrapper(vars(builtins), "eval") is eval
+
+    target = "contextlib.ContextDecorator.__call__"
+    cfg = {
+        "_target_": target,
+        "_args_": [context_manager, dict.get],
+        "_convert_": "all",
+    }
+    with raises(
+        InstantiationException,
+        match="not in the Hydra execution whitelist",
+    ):
+        _instantiate2.instantiate(config_with_objects(cfg), _execution_whitelist_=target)
+
+
+@mark.parametrize("target", ["lerna.utils.instantiate", "lerna.utils.call"])
+def test_execution_whitelist_cannot_authorize_instantiate_reentry(target: str) -> None:
+    cfg = {"_target_": target, "_recursive_": False, "config": {}}
+
+    with raises(
+        InstantiationException,
+        match=r"reentrant instantiate calls do not safely inherit",
+    ):
+        _instantiate2.instantiate(cfg, _execution_whitelist_=target)
+
+
+def test_discovery_can_return_authorized_process_environment_mutator() -> None:
+    target = "lerna.utils.get_method"
+    path = "os.environ.update"
+    result = _instantiate2.instantiate(
+        {"_target_": target, "path": path},
+        _execution_whitelist_=[target, path],
+    )
+    assert result == os.environ.update
+
+
+@mark.parametrize(
+    "path",
+    [
+        "sys.last_exc",
+        "sys.last_exc.__traceback__.tb_frame.f_locals",
+        "sys.last_traceback",
+        "sys.last_traceback.tb_frame.f_locals.copy",
+        "sys.last_value",
+        "sys.last_value.__traceback__.tb_frame.f_globals",
+    ],
+)
+def test_discovery_cannot_access_last_exception_state(path: str) -> None:
+    target = "lerna.utils.get_object"
+    with raises(InstantiationException, match="exposes implementation state"):
+        _instantiate2.instantiate(
+            {"_target_": target, "path": path},
+            _execution_whitelist_=[target, path],
+        )
+
+
+@mark.parametrize(
+    "target",
+    [
+        "lerna.utils.get_class",
+        "lerna.utils.get_method",
+        "lerna.utils.get_static_method",
+        "lerna.utils.get_object",
+    ],
+)
+def test_partial_discovery_target_rechecks_runtime_path(target: str) -> None:
+    cfg = {"_target_": target, "_partial_": True, "path": "builtins.int"}
+    deferred = _instantiate2.instantiate(cfg, _execution_whitelist_=[target, "builtins.int"])
+
+    assert deferred() is int
+    with raises(InstantiationException, match="not in the Hydra execution whitelist"):
+        deferred(path="builtins.eval")
+
+
+def test_whitelist_blocks_module_attribute_aliases(monkeypatch: MonkeyPatch) -> None:
+    # An application wildcard must not authorize a re-exported stdlib target.
+    monkeypatch.setitem(sys.modules, "example_app", sys.modules[__name__])
+    monkeypatch.setattr(sys.modules[__name__], "stdlib_alias", os.system, raising=False)
+    cfg = OmegaConf.create({"_target_": "example_app.stdlib_alias"})
+    with raises(
+        InstantiationException,
+        match="not in the Hydra execution whitelist",
+    ):
+        _instantiate2.instantiate(cfg, _execution_whitelist_="example_app.*")
+
+
+@mark.parametrize("target", ["os.getcwd", "os.path.join"])
+def test_whitelist_allows_os_implementation_aliases(target: str) -> None:
+    assert callable(_resolve_target(target, "", (target,)))
+
+
+@mark.parametrize("target", [os.getcwd, os.path.join])
+def test_whitelist_allows_os_callable_objects(target: Callable[..., Any]) -> None:
+    name = execution_policy._get_os_alias_target(execution_policy._get_resolved_target_name_for_check(target))
+    assert _resolve_target(target, "", (name,)) is target
+
+
+@mark.parametrize("target", ["posix.system", "ntpath.join"])
+def test_whitelist_does_not_alias_literal_target_strings(target: str) -> None:
+    with raises(InstantiationException, match="not in the Hydra execution whitelist"):
+        _resolve_target(target, "", ("os.system", "os.path.join"))
+
+
+def test_discovery_cannot_return_bound_process_environment_mutator_in_legacy_mode() -> None:
+    target = "lerna.utils.get_method"
+    path = "os.environ.update"
+
+    with raises(InstantiationException, match="cannot modify the process environment"):
+        _instantiate2.instantiate(
+            {"_target_": target, "path": path},
+            _execution_whitelist_=None,
+        )
+
+
+def test_environment_mutation_requires_explicit_target_authorization(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    data: dict[bytes, bytes] = {}
+    environ = cast(Any, os._Environ)(data, os.fsencode, os.fsdecode, os.fsencode, os.fsdecode)
+    monkeypatch.setattr(sys.modules[__name__], "environment_probe", environ, raising=False)
+    monkeypatch.setattr(os, "putenv", lambda _key, _value: None)
+    target = f"{__name__}.environment_probe.update"
+    cfg = {"_target_": target, "NEW": "value"}
+    with raises(InstantiationException, match="not in the Hydra execution whitelist"):
+        _instantiate2.instantiate(cfg, _execution_whitelist_=[])
+    assert data == {}
+    _instantiate2.instantiate(cfg, _execution_whitelist_=target)
+    assert data == {b"NEW": b"value"}
+
+
+def test_partial_type_reauthorizes_runtime_arguments_in_legacy_mode() -> None:
+    deferred = _instantiate2.instantiate(
+        {"_target_": "builtins.type", "_partial_": True},
+        _execution_whitelist_=None,
+    )
+
+    assert deferred(10) is int
+    with raises(
+        InstantiationException,
+        match="cannot be used for dynamic class construction",
+    ):
+        deferred("Selector", (), {"__call__": dict.get})
+
+
+def test_partial_non_callable_mock_reauthorizes_runtime_configuration_in_legacy_mode() -> None:
+    target = "unittest.mock.NonCallableMock"
+    deferred = _instantiate2.instantiate({"_target_": target, "_partial_": True}, _execution_whitelist_=None)
+
+    assert not callable(deferred(name="inert"))
+    with raises(
+        InstantiationException,
+        match="cannot configure callable attributes",
+    ):
+        deferred(**{"child.side_effect": dict.get})
+    with raises(
+        InstantiationException,
+        match="cannot configure callable attributes",
+    ):
+        deferred(None, {})
+
+
+@mark.parametrize("target", ["builtins.type", "abc.ABCMeta"])
+def test_dynamic_type_construction_can_be_authorized(target: str) -> None:
+    cfg = {
+        "_target_": target,
+        # OmegaConf 2.3 converts tuple literals to lists.
+        "_args_": ["Selector", {"_target_": "builtins.tuple"}, {"__module__": __name__}],
+        "_convert_": "all",
+    }
+    result = _instantiate2.instantiate(cfg, _execution_whitelist_=[target, "builtins.tuple", f"{__name__}.Selector"])
+    assert isinstance(result, type)
+    assert result.__name__ == "Selector"
+
+
+@mark.parametrize(
+    "unsafe_kwargs",
+    [
+        {"child": dict.get},
+        {"child.side_effect": dict.get},
+        {"wraps": {}},
+    ],
+)
+def test_non_callable_mock_configuration_can_be_authorized(
+    unsafe_kwargs: dict[str, Any],
+) -> None:
+    target = "unittest.mock.NonCallableMock"
+    result = _instantiate2.instantiate(
+        config_with_objects({"_target_": target, **unsafe_kwargs}),
+        _execution_whitelist_=target,
+    )
+    assert not callable(result)
 
 
 def test_blacklisted_os_alias_fails(instantiate_func: Any) -> None:
