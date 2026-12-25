@@ -20,7 +20,7 @@ from textwrap import dedent
 from typing import Any, cast
 from unittest.mock import NonCallableMock
 
-from omegaconf import MISSING, AnyNode, DictConfig, ListConfig, MissingMandatoryValue, OmegaConf
+from omegaconf import MISSING, AnyNode, DictConfig, ListConfig, MissingMandatoryValue, OmegaConf, read_write
 from omegaconf._utils import is_supported_union_annotation
 from omegaconf.errors import ReadonlyConfigError, UnsupportedValueType, ValidationError
 from pytest import MonkeyPatch, fixture, mark, param, raises, skip, warns
@@ -709,44 +709,100 @@ class ConfigMutationProbe:
             raise RuntimeError("expected failure")
 
 
-requires_structured_union = mark.skipif(not is_supported_union_annotation(TreeConf | int), reason="OmegaConf lacks structured union support")
+class NestedConfigMutationProbe:
+    def __init__(self, payload: DictConfig) -> None:
+        self.payload = payload
+        with read_write(payload):
+            payload.child.value = 20
 
 
-@requires_structured_union
-def test_union_argument_is_readonly_during_instantiation(instantiate_func: Any) -> None:
-    @dataclass
-    class Config:
-        _target_: str = f"{__name__}.ConfigMutationProbe"
-        _recursive_: bool = False
-        payload: TreeConf | int = field(default_factory=lambda: TreeConf(value=10))
-
-    cfg = OmegaConf.structured(Config)
-    OmegaConf.set_readonly(cfg.payload, False)
-    result = instantiate_func(cfg)
-    assert result.mutation_blocked
-    assert cfg.payload.value == 10
-    assert not OmegaConf.is_readonly(cfg.payload)
-
-
-def test_no_override_config_readonly_is_restored_after_failure(
-    instantiate_func: Any,
-) -> None:
+@mark.parametrize("readonly", [None, True])
+@mark.parametrize("partial_factory", [False, True])
+def test_instantiate_preserves_source_mutability(instantiate_func: Any, readonly: bool | None, partial_factory: bool) -> None:
     cfg = OmegaConf.create(
         {
             "_target_": "lerna.tests.instantiate.test_instantiate.ConfigMutationProbe",
+            "_partial_": partial_factory,
+            "_recursive_": False,
+            "payload": {"value": 10},
+        }
+    )
+    OmegaConf.set_readonly(cfg, readonly)
+    result = instantiate_func(cfg)
+    if partial_factory:
+        result = result()
+
+    assert result.payload is cfg.payload
+    assert result.readonly is readonly
+    assert result.mutation_blocked is bool(readonly)
+    assert cfg.payload.value == (10 if readonly else 20)
+    assert cfg._get_node_flag("readonly") is readonly
+    assert cfg.payload._get_node_flag("readonly") is None
+
+
+def test_top_level_sequence_preserves_source_mutability(instantiate_func: Any) -> None:
+    cfg = OmegaConf.create(
+        [
+            {
+                "_target_": "lerna.tests.instantiate.test_instantiate.ConfigMutationProbe",
+                "_recursive_": False,
+                "payload": {"value": 10},
+            }
+        ]
+    )
+    OmegaConf.set_readonly(cfg[0].payload, False)
+
+    result = instantiate_func(cfg)
+
+    assert result[0].payload is cfg[0].payload
+    assert not result[0].mutation_blocked
+    assert cfg[0].payload.value == 20
+    assert cfg._get_node_flag("readonly") is None
+    assert cfg[0].payload._get_node_flag("readonly") is False
+
+
+@mark.parametrize("partial_factory", [False, True])
+def test_constructor_failure_preserves_source_mutations(instantiate_func: Any, partial_factory: bool) -> None:
+    cfg = OmegaConf.create(
+        {
+            "_target_": "lerna.tests.instantiate.test_instantiate.ConfigMutationProbe",
+            "_partial_": partial_factory,
             "_recursive_": False,
             "payload": {"value": 10},
             "fail": True,
         }
     )
-    original_readonly = cfg._get_node_flag("readonly")
-
     with raises(RuntimeError, match="expected failure"):
-        instantiate_func(cfg)
+        if partial_factory:
+            instantiate_func(cfg)()
+        else:
+            instantiate_func(cfg)
 
-    assert cfg.payload.value == 10
-    assert cfg._get_node_flag("readonly") is original_readonly
+    assert cfg.payload.value == 20
+    assert cfg._get_node_flag("readonly") is None
+    assert cfg.payload._get_node_flag("readonly") is None
+
+
+def test_no_override_config_read_write_unlocks_nested_nodes(
+    instantiate_func: Any,
+) -> None:
+    cfg = OmegaConf.create(
+        {
+            "_target_": "lerna.tests.instantiate.test_instantiate.NestedConfigMutationProbe",
+            "_recursive_": False,
+            "payload": {"child": {"value": 10}},
+        }
+    )
+
+    result = instantiate_func(cfg)
+
+    assert result.payload is cfg.payload
+    assert cfg.payload.child.value == 20
     assert not OmegaConf.is_readonly(cfg.payload)
+    assert not OmegaConf.is_readonly(cfg.payload.child)
+
+
+requires_structured_union = mark.skipif(not is_supported_union_annotation(TreeConf | int), reason="OmegaConf lacks structured union support")
 
 
 @mark.parametrize("src", [{"_target_": "lerna.tests.instantiate.Adam"}])
@@ -1024,7 +1080,7 @@ def test_invalid_exception_notes_do_not_replace_target_error() -> None:
         raise error
 
     with raises(ValueError, match="original failure") as exc_info:
-        _instantiate2._call_target(fail, False, (), {}, "nested", UNSAFE_DISABLE_EXECUTION_CHECKS, None)
+        _instantiate2._call_target(fail, False, (), {}, "nested", UNSAFE_DISABLE_EXECUTION_CHECKS)
     assert exc_info.value is error
 
 
@@ -1043,7 +1099,7 @@ def test_interrupting_exception_notes_do_not_replace_target_error() -> None:
 
     caught = None
     try:
-        _instantiate2._call_target(fail, False, (), {}, "nested", UNSAFE_DISABLE_EXECUTION_CHECKS, None)
+        _instantiate2._call_target(fail, False, (), {}, "nested", UNSAFE_DISABLE_EXECUTION_CHECKS)
     except BaseException as exc:  # noqa: BLE001
         caught = exc
     assert caught is error

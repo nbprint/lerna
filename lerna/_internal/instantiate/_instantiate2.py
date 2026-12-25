@@ -3,9 +3,8 @@
 import copy
 import inspect
 import re
-import weakref
-from collections.abc import Callable, Generator, Sequence
-from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
+from collections.abc import Callable, Sequence
+from contextlib import ExitStack
 from contextvars import ContextVar
 from enum import Enum
 from textwrap import dedent
@@ -80,7 +79,6 @@ else:
 
 
 ConfigOverlay = dict[str, Any] | DictConfig
-DeferredCallContext = Callable[[_DeferredTarget, tuple[Any, ...], dict[str, Any]], AbstractContextManager[None]] | None
 _INSTANTIATE_OVERRIDE_RESOLVER = "lerna.instantiate_override"
 _INSTANTIATE_OVERRIDE_STORAGE = "_lerna_instantiate_overrides"
 _ISOLATE_UNSPECIFIED_: Any = object()
@@ -132,81 +130,6 @@ def _is_target(x: Any) -> bool:
     if OmegaConf.is_dict(x):
         return "_target_" in x
     return False
-
-
-@contextmanager
-def _read_only_config_tree(*configs: Node) -> Generator[None]:
-    context_roots = {id(config._get_root()) for config in configs}
-    nodes = []
-    pending: list[Node] = []
-    for config in configs:
-        ancestor: Node | None = config
-        while ancestor is not None:
-            # Merged nodes can retain a parent only as interpolation context and
-            # may therefore not be owned by the next ancestor.
-            pending.append(ancestor)
-            ancestor = ancestor._get_parent_container()
-    seen = set()
-    while pending:
-        node = pending.pop()
-        if id(node) in seen:
-            continue
-        seen.add(id(node))
-
-        if isinstance(node, Container):
-            nodes.append(node)
-            keys: Sequence[Any]
-            if isinstance(node, DictConfig):
-                keys = list(node.keys())
-            else:
-                keys = range(len(cast(Sequence[Any], node)))
-            for key in keys:
-                child = node._get_child(key)
-                if isinstance(child, Node):
-                    pending.append(child)
-
-    root_overrides = ExitStack()
-    descendant_overrides = ExitStack()
-    try:
-        for node in nodes:
-            if id(node) in context_roots or node._is_flags_root():
-                root_overrides.enter_context(flag_override(node, "readonly", True))
-            elif node._get_node_flag("readonly") is not True:
-                # Remove local False overrides so the node inherits the guard.
-                # Leaving descendants without local True flags also preserves
-                # read_write(parent)'s normal subtree behavior.
-                descendant_overrides.enter_context(flag_override(node, "readonly", None))
-        yield
-    finally:
-        # Restore roots before descendants so context-parented nodes invalidate
-        # their inherited flag cache against the restored root state.
-        root_overrides.close()
-        descendant_overrides.close()
-
-
-class _ReadOnlyDeferredTargetContext:
-    def __init__(self, config: Node | None) -> None:
-        self._config_refs: list[weakref.ReferenceType[Node]] = []
-        while config is not None:
-            self._config_refs.append(weakref.ref(config))
-            config = config._get_parent_container()
-
-    def __call__(
-        self,
-        _deferred: _DeferredTarget,
-        _args: tuple[Any, ...],
-        _kwargs: dict[str, Any],
-    ) -> AbstractContextManager[None]:
-        configs = [config for ref in self._config_refs if (config := ref()) is not None]
-        return _read_only_config_tree(*configs) if configs else nullcontext()
-
-    def __deepcopy__(self, memo: dict[int, Any]) -> "_ReadOnlyDeferredTargetContext":
-        # A deep-copied deferred target remains in this process and can retain
-        # callable closures that reach the source tree, so preserve its guard.
-        copied = type(self)(None)
-        memo[id(self)] = copied
-        copied._config_refs = self._config_refs.copy()
-        return copied
 
 
 def _warn_legacy_execution_whitelist(target: str) -> None:
@@ -284,7 +207,6 @@ def _call_target(
     kwargs: dict[str, Any],
     full_key: str,
     execution_whitelist: NormalizedExecutionWhitelist,
-    deferred_call_context: DeferredCallContext,
 ) -> Any:
     """Call target (type) with args and kwargs."""
     args, kwargs = _extract_pos_args(args, kwargs, full_key)
@@ -315,7 +237,6 @@ def _call_target(
             deferred._hydra_full_key = full_key
             deferred._hydra_execution_whitelist = execution_whitelist
             deferred._hydra_execution_policy = _get_active_execution_policy()
-            deferred._hydra_call_context = deferred_call_context
             return deferred
         except Exception as e:
             _add_full_key_note(e, full_key)
@@ -333,7 +254,6 @@ def _call_target(
         full_key,
         execution_whitelist,
         discovery_path=discovery_path,
-        call_context=deferred_call_context,
     )
 
 
@@ -540,8 +460,6 @@ def _instantiate_impl(
     execution_whitelist: NormalizedExecutionWhitelist,
     use_config_isolation_default: bool = False,
 ) -> Any:
-    source_config_is_omegaconf = OmegaConf.is_config(config)
-
     for index, value in enumerate(args):
         _validate_callsite_override(value, (_Keys.ARGS, index))
     for key, value in kwargs.items():
@@ -582,24 +500,17 @@ def _instantiate_impl(
                 is_root=True,
                 execution_whitelist=execution_whitelist,
             )
-        guard = _read_only_config_tree(config) if source_config_is_omegaconf else nullcontext()
-        deferred_call_context = _ReadOnlyDeferredTargetContext(config) if source_config_is_omegaconf else None
-        # No private copy was made for OmegaConf input. Keep the entire
-        # instantiation read-only, including target constructors.
-        with guard:
-            return instantiate_node(
-                config,
-                *args,
-                overrides=kwargs,
-                is_root=True,
-                execution_whitelist=execution_whitelist,
-                deferred_call_context=deferred_call_context,
-            )
+        return instantiate_node(
+            config,
+            *args,
+            overrides=kwargs,
+            is_root=True,
+            execution_whitelist=execution_whitelist,
+        )
     elif _is_sequence_config(config):
         if _ISOLATE_CONFIG_ARGUMENTS.get():
             config = _copy_config_with_parent_context(config)
             _resolve_isolated_config(config)
-            source_config_is_omegaconf = False
         _recursive_ = kwargs.pop(_Keys.RECURSIVE, True)
         _convert_ = kwargs.pop(_Keys.CONVERT, ConvertMode.NONE)
         _partial_ = kwargs.pop(_Keys.PARTIAL, False)
@@ -608,18 +519,14 @@ def _instantiate_impl(
             sequence_type = "tuple" if _is_tuple_config(config) else "list"
             raise InstantiationException(f"The _partial_ keyword is not compatible with top-level {sequence_type} instantiation")
 
-        guard = _read_only_config_tree(config) if source_config_is_omegaconf else nullcontext()
-        deferred_call_context = _ReadOnlyDeferredTargetContext(config) if source_config_is_omegaconf else None
-        with guard:
-            return instantiate_node(
-                config,
-                *args,
-                recursive=_recursive_,
-                convert=_convert_,
-                partial=_partial_,
-                execution_whitelist=execution_whitelist,
-                deferred_call_context=deferred_call_context,
-            )
+        return instantiate_node(
+            config,
+            *args,
+            recursive=_recursive_,
+            convert=_convert_,
+            partial=_partial_,
+            execution_whitelist=execution_whitelist,
+        )
     else:
         raise InstantiationException(
             dedent(f"""\
@@ -776,7 +683,6 @@ def _instantiate_override(
     convert: str | ConvertMode,
     recursive: bool,
     execution_whitelist: NormalizedExecutionWhitelist,
-    deferred_call_context: DeferredCallContext,
 ) -> Any:
     if is_structured_config(value):
         return value
@@ -794,7 +700,6 @@ def _instantiate_override(
             convert=convert,
             recursive=recursive,
             execution_whitelist=execution_whitelist,
-            deferred_call_context=deferred_call_context,
         )
 
     if isinstance(value, (list, tuple)):
@@ -804,7 +709,6 @@ def _instantiate_override(
                 convert=convert,
                 recursive=recursive,
                 execution_whitelist=execution_whitelist,
-                deferred_call_context=deferred_call_context,
             )
             for item in value
         ]
@@ -816,7 +720,6 @@ def _instantiate_override(
             convert=convert,
             recursive=recursive,
             execution_whitelist=execution_whitelist,
-            deferred_call_context=deferred_call_context,
         )
     return value
 
@@ -1097,7 +1000,6 @@ def _instantiate_effective_value(
     convert: str | ConvertMode,
     recursive: bool,
     execution_whitelist: NormalizedExecutionWhitelist,
-    deferred_call_context: DeferredCallContext,
 ) -> Any:
     if overrides is not None and key in overrides:
         override = overrides[key]
@@ -1114,7 +1016,6 @@ def _instantiate_effective_value(
                         convert=convert,
                         recursive=recursive,
                         execution_whitelist=execution_whitelist,
-                        deferred_call_context=deferred_call_context,
                     )
                 return value
         return _instantiate_override(
@@ -1122,7 +1023,6 @@ def _instantiate_effective_value(
             convert=convert,
             recursive=recursive,
             execution_whitelist=execution_whitelist,
-            deferred_call_context=deferred_call_context,
         )
 
     value = node[key]
@@ -1132,7 +1032,6 @@ def _instantiate_effective_value(
             convert=convert,
             recursive=recursive,
             execution_whitelist=execution_whitelist,
-            deferred_call_context=deferred_call_context,
         )
     return value
 
@@ -1146,7 +1045,6 @@ def instantiate_node(
     partial: bool = False,
     is_root: bool = False,
     execution_whitelist: NormalizedExecutionWhitelist = None,
-    deferred_call_context: DeferredCallContext = None,
 ) -> Any:
     # Return None if config is None
     if node is None or (OmegaConf.is_config(node) and node._is_none() and not overrides):
@@ -1192,7 +1090,6 @@ def instantiate_node(
                 convert=convert,
                 recursive=recursive,
                 execution_whitelist=execution_whitelist,
-                deferred_call_context=deferred_call_context,
             )
             for item in node._iter_ex(resolve=True)
         ]
@@ -1222,7 +1119,6 @@ def instantiate_node(
                         convert=convert,
                         recursive=recursive,
                         execution_whitelist=execution_whitelist,
-                        deferred_call_context=deferred_call_context,
                     )
                     kwargs[key] = _convert_node(value, convert)
 
@@ -1233,7 +1129,6 @@ def instantiate_node(
                 kwargs,
                 full_key,
                 execution_whitelist,
-                deferred_call_context,
             )
         else:
             object_type = node._metadata.object_type
@@ -1258,7 +1153,6 @@ def instantiate_node(
                         convert=convert,
                         recursive=recursive,
                         execution_whitelist=execution_whitelist,
-                        deferred_call_context=deferred_call_context,
                     )
                 return dict_items
             else:
@@ -1276,7 +1170,6 @@ def instantiate_node(
                             convert=convert,
                             recursive=recursive,
                             execution_whitelist=execution_whitelist,
-                            deferred_call_context=deferred_call_context,
                         )
                     )
                 cfg._set_parent(node)
