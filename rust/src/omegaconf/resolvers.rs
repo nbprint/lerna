@@ -13,7 +13,8 @@ use super::errors::{ErrorKind, Result};
 use super::grammar;
 use super::interpolation::Memo;
 use super::text::py_str;
-use crate::config::{parse_yaml, ConfigValue};
+use super::yaml;
+use crate::config::ConfigValue;
 
 /// What a resolver can see of the config it is called for.
 pub struct ResolverContext<'a> {
@@ -190,9 +191,7 @@ fn decode(ctx: &ResolverContext<'_>, args: &[ConfigValue]) -> Result<Resolved> {
 fn create(_ctx: &ResolverContext<'_>, args: &[ConfigValue]) -> Result<Resolved> {
     arity("oc.create", args, 1, 1)?;
     match &args[0] {
-        ConfigValue::String(yaml) => parse_yaml(yaml)
-            .map(Resolved::Value)
-            .map_err(|e| err(ErrorKind::ConfigValue, e.to_string())),
+        ConfigValue::String(text) => yaml::load_root(text).map(Resolved::Value),
         value => Ok(Resolved::Value(value.clone())),
     }
 }

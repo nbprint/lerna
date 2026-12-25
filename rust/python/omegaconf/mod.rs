@@ -55,6 +55,13 @@ create_exception!(
     InterpolationResolutionError
 );
 
+/// `yaml.YAMLError`, the base of what `omegaconf` raises for bad YAML. It is only
+/// available when PyYAML is installed.
+fn yaml_error(py: Python<'_>, message: &str) -> PyResult<PyErr> {
+    let error = py.import("yaml")?.getattr("YAMLError")?.call1((message,))?;
+    Ok(PyErr::from_value(error))
+}
+
 /// Raise the Python exception that matches an error of the Rust implementation.
 ///
 /// OmegaConf's key, index, type and value errors also derive from the built-in
@@ -69,6 +76,8 @@ pub(crate) fn to_py_err(error: OmegaConfError) -> PyErr {
         ErrorKind::ConfigType | ErrorKind::Type => PyTypeError::new_err(message),
         ErrorKind::ConfigIndex => PyIndexError::new_err(message),
         ErrorKind::ConfigValue => PyValueError::new_err(message),
+        ErrorKind::Yaml => Python::attach(|py| yaml_error(py, &message))
+            .unwrap_or_else(|_| PyValueError::new_err(message)),
         ErrorKind::GrammarParse => GrammarParseError::new_err(message),
         ErrorKind::InterpolationResolution => InterpolationResolutionError::new_err(message),
         ErrorKind::UnsupportedInterpolationType => UnsupportedInterpolationType::new_err(message),

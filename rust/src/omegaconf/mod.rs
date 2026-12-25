@@ -18,6 +18,7 @@ mod interpolation;
 pub mod merge;
 pub mod resolvers;
 mod text;
+pub mod yaml;
 
 pub use config::{Config, NodeId, Resolved, Type, TypeSpec};
 pub use errors::{ErrorKind, OmegaConfError, Result};

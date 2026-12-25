@@ -241,20 +241,14 @@ class TestRustOverrideParserIntegration:
 
 
 class TestRustConfigValueIntegration:
-    @pytest.mark.parametrize(
-        "yaml, expected",
-        [
-            ("!custom {name: hello}", {"name": "hello"}),
-            ("!custom name: hello", {"name": "hello"}),
-            ("name: !custom hello", {"name": "hello"}),
-        ],
-    )
-    def test_omegaconf_from_yaml_accepts_tags(self, yaml, expected):
+    @pytest.mark.parametrize("text", ["!custom {name: hello}", "!custom name: hello", "name: !custom hello"])
+    def test_omegaconf_from_yaml_rejects_unknown_tags(self, text):
+        import yaml
+
         import lerna.lerna as rs
 
-        config = rs.OmegaConf.from_yaml(yaml)
-
-        assert rs.OmegaConf.to_container(config) == expected
+        with pytest.raises(yaml.YAMLError, match="could not determine a constructor for the tag '!custom'"):
+            rs.OmegaConf.from_yaml(text)
 
     def test_list_accepts_config_values(self):
         import lerna.lerna as rs

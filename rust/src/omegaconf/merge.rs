@@ -340,7 +340,7 @@ mod tests {
         // An interpolation to a dict is expanded before a dict is merged into it.
         assert_eq!(
             merged("a: {x: 1}\nb: ${a}", "b: {y: 2}"),
-            "a:\n  x: 1\nb:\n  x: 1\n  y: 2\n"
+            "a:\n  x: 1\nb:\n  x: 1\n  'y': 2\n"
         );
     }
 
