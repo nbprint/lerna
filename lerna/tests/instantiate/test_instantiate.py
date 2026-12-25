@@ -10,6 +10,7 @@ import os
 import pickle
 import re
 import sys
+import traceback
 import warnings
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -19,10 +20,12 @@ from typing import Any, cast
 from unittest.mock import NonCallableMock
 
 from omegaconf import MISSING, AnyNode, DictConfig, ListConfig, MissingMandatoryValue, OmegaConf
+from omegaconf.errors import ReadonlyConfigError
 from pytest import MonkeyPatch, fixture, mark, param, raises, skip, warns
 
 import lerna
 from lerna._internal import execution_policy
+from lerna._internal.execution_policy import UNSAFE_DISABLE_EXECUTION_CHECKS
 from lerna._internal.instantiate import _instantiate2
 from lerna._internal.instantiate._instantiate2 import _resolve_target
 from lerna.errors import InstantiationException
@@ -39,6 +42,7 @@ from lerna.tests.instantiate import (
     CenterCropConf,
     Compose,
     ComposeConf,
+    ExceptionTakingNoArgument,
     IllegalType,
     KeywordsInParamsClass,
     Mapping,
@@ -668,12 +672,44 @@ def test_class_instantiate_list_item(instantiate_func: Any, config: Any) -> Any:
     assert OmegaConf.is_config(obj.c)
 
 
+class ConfigMutationProbe:
+    def __init__(self, payload: DictConfig, fail: bool = False) -> None:
+        self.payload = payload
+        self.readonly = OmegaConf.is_readonly(payload)
+        try:
+            payload.value = 20
+        except ReadonlyConfigError:
+            self.mutation_blocked = True
+        else:
+            self.mutation_blocked = False
+        if fail:
+            raise RuntimeError("expected failure")
+
+
+def test_no_override_config_readonly_is_restored_after_failure(
+    instantiate_func: Any,
+) -> None:
+    cfg = OmegaConf.create(
+        {
+            "_target_": "lerna.tests.instantiate.test_instantiate.ConfigMutationProbe",
+            "_recursive_": False,
+            "payload": {"value": 10},
+            "fail": True,
+        }
+    )
+    original_readonly = cfg._get_node_flag("readonly")
+
+    with raises(RuntimeError, match="expected failure"):
+        instantiate_func(cfg)
+
+    assert cfg.payload.value == 10
+    assert cfg._get_node_flag("readonly") is original_readonly
+    assert not OmegaConf.is_readonly(cfg.payload)
+
+
 @mark.parametrize("src", [{"_target_": "lerna.tests.instantiate.Adam"}])
 def test_instantiate_adam(instantiate_func: Any, config: Any) -> None:
-    with raises(
-        InstantiationException,
-        match=r"Error in call to target 'lerna.tests.instantiate\.Adam':\nTypeError\(.*\)",
-    ):
+    with raises(TypeError, match="missing 1 required positional argument: 'params'"):
         # can't instantiate without passing params
         instantiate_func(config)
 
@@ -712,10 +748,7 @@ def test_regression_1483(instantiate_func: Any, is_partial: bool) -> None:
     [(True, Parameters([1, 2, 3])), (False, partial(Parameters))],
 )
 def test_instantiate_adam_conf(instantiate_func: Any, is_partial: bool, expected_params: Any) -> None:
-    with raises(
-        InstantiationException,
-        match=r"Error in call to target 'lerna.tests.instantiate\.Adam':\nTypeError\(.*\)",
-    ):
+    with raises(TypeError, match="missing 1 required positional argument: 'params'"):
         # can't instantiate without passing params
         instantiate_func(AdamConf())
 
@@ -748,14 +781,7 @@ def test_instantiate_adam_conf_with_convert(instantiate_func: Any) -> None:
 
 def test_instantiate_with_missing_module(instantiate_func: Any) -> None:
     _target_ = "lerna.tests.instantiate.ClassWithMissingModule"
-    with raises(
-        InstantiationException,
-        match=dedent(
-            rf"""
-            Error in call to target '{re.escape(_target_)}':
-            ModuleNotFoundError\("No module named 'some_missing_module'",?\)"""
-        ).strip(),
-    ):
+    with raises(ModuleNotFoundError, match="No module named 'some_missing_module'"):
         # can't instantiate when importing a missing module
         instantiate_func({"_target_": _target_})
 
@@ -764,16 +790,7 @@ def test_instantiate_target_raising_exception_taking_no_arguments(
     instantiate_func: Any,
 ) -> None:
     _target_ = "lerna.tests.instantiate.raise_exception_taking_no_argument"
-    with raises(
-        InstantiationException,
-        match=(
-            dedent(
-                rf"""
-                Error in call to target '{re.escape(_target_)}':
-                ExceptionTakingNoArgument\('Err message',?\)"""
-            ).strip()
-        ),
-    ):
+    with raises(ExceptionTakingNoArgument, match="Err message"):
         instantiate_func({}, _target_=_target_)
 
 
@@ -781,19 +798,89 @@ def test_instantiate_target_raising_exception_taking_no_arguments_nested(
     instantiate_func: Any,
 ) -> None:
     _target_ = "lerna.tests.instantiate.raise_exception_taking_no_argument"
-    with raises(
-        InstantiationException,
-        match=(
-            dedent(
-                rf"""
-                Error in call to target '{re.escape(_target_)}':
-                ExceptionTakingNoArgument\('Err message',?\)
-                full_key: foo
-                """
-            ).strip()
-        ),
-    ):
-        instantiate_func({"foo": {"_target_": _target_}})
+    with raises(ExceptionTakingNoArgument, match="Err message") as exc_info:
+        instantiate_func({"_target_": "builtins.dict", "foo": {"_target_": _target_}})
+    notes = ["full_key: foo"] if sys.version_info >= (3, 11) else []
+    assert getattr(exc_info.value, "__notes__", []) == notes
+    if notes:
+        assert "full_key: foo" in "".join(traceback.TracebackException.from_exception(exc_info.value).format())
+    assert exc_info.value.__cause__ is None
+
+
+def test_deferred_target_error_has_config_path_note(instantiate_func: Any) -> None:
+    deferred = instantiate_func(
+        {
+            "foo": {
+                "_target_": "lerna.tests.instantiate.raise_exception_taking_no_argument",
+                "_partial_": True,
+            }
+        }
+    )
+    with raises(ExceptionTakingNoArgument, match="Err message") as exc_info:
+        deferred.foo()
+    notes = ["full_key: foo"] if sys.version_info >= (3, 11) else []
+    assert getattr(exc_info.value, "__notes__", []) == notes
+    assert exc_info.value.__cause__ is None
+
+
+def test_partial_construction_error_keeps_original_type(instantiate_func: Any, monkeypatch: MonkeyPatch) -> None:
+    def fail_deferred(*args: Any, **kwargs: Any) -> Any:
+        raise ValueError("deferred construction failed")
+
+    monkeypatch.setattr(_instantiate2, "_DeferredTarget", fail_deferred)
+    with raises(ValueError, match="deferred construction failed") as exc_info:
+        instantiate_func(
+            {
+                "foo": {
+                    "_target_": "lerna.tests.instantiate.module_function",
+                    "_partial_": True,
+                }
+            }
+        )
+    notes = ["full_key: foo"] if sys.version_info >= (3, 11) else []
+    assert getattr(exc_info.value, "__notes__", []) == notes
+    assert exc_info.value.__cause__ is None
+
+
+def test_invalid_positional_args_keep_config_path_without_chain(
+    instantiate_func: Any,
+) -> None:
+    with raises(InstantiationException, match="full_key: foo") as exc_info:
+        instantiate_func({"foo": {"_target_": "lerna.tests.instantiate.module_function", "_args_": 42}})
+    assert exc_info.value.__cause__ is None
+
+
+def test_invalid_exception_notes_do_not_replace_target_error() -> None:
+    error = ValueError("original failure")
+    error.__notes__ = "invalid notes"
+
+    def fail() -> None:
+        raise error
+
+    with raises(ValueError, match="original failure") as exc_info:
+        _instantiate2._call_target(fail, False, (), {}, "nested", UNSAFE_DISABLE_EXECUTION_CHECKS, None)
+    assert exc_info.value is error
+
+
+@mark.skipif(sys.version_info < (3, 11), reason="Exception notes require Python 3.11")
+def test_interrupting_exception_notes_do_not_replace_target_error() -> None:
+    class InterruptingNotesError(Exception):
+        def __getattribute__(self, name: str) -> Any:
+            if name == "__notes__":
+                raise KeyboardInterrupt("notes unavailable")
+            return super().__getattribute__(name)
+
+    error = InterruptingNotesError("original failure")
+
+    def fail() -> None:
+        raise error
+
+    caught = None
+    try:
+        _instantiate2._call_target(fail, False, (), {}, "nested", UNSAFE_DISABLE_EXECUTION_CHECKS, None)
+    except BaseException as exc:  # noqa: BLE001
+        caught = exc
+    assert caught is error
 
 
 def test_toplevel_list_partial_not_allowed(instantiate_func: Any) -> None:
@@ -1529,6 +1616,16 @@ def test_cannot_locate_target(instantiate_func: Any) -> None:
         ),
         chained.args[0],
     )
+
+
+def test_lookup_does_not_wrap_unexpected_error(monkeypatch: MonkeyPatch) -> None:
+    def fail_lookup(path: str) -> Any:
+        raise RuntimeError("import-time failure")
+
+    monkeypatch.setattr(_instantiate2, "_locate", fail_lookup)
+    with raises(RuntimeError, match="import-time failure") as exc_info:
+        _resolve_target("some.module", "nested", UNSAFE_DISABLE_EXECUTION_CHECKS)
+    assert exc_info.value.__cause__ is None
 
 
 @mark.parametrize("target", ["os.remove", "shutil.rmtree", "_sitebuiltins.Quitter"])
@@ -2275,6 +2372,21 @@ def test_resolved_partial_target_substitutes_placeholder_before_guard_in_legacy_
         )
 
     assert initialized_subclasses == []
+
+
+@mark.skipif(
+    not hasattr(functools, "Placeholder"),
+    reason="functools.Placeholder requires Python 3.14",
+)
+def test_resolved_partial_target_preserves_unfilled_placeholder_error() -> None:
+    placeholder = functools.Placeholder
+    target = partial(pow, placeholder, 2)
+
+    with raises(TypeError, match="missing positional arguments in 'partial' call"):
+        _instantiate2.instantiate(
+            {"_target_": target},
+            _execution_whitelist_="builtins.pow",
+        )
 
 
 def test_metaclass_constructor_method_is_not_allowed_in_legacy_mode() -> None:
