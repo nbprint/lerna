@@ -47,6 +47,7 @@ from lerna._internal.execution_policy import (
     _validated_execution_policy,
     _with_full_key,
 )
+from lerna._internal.omegaconf_compat import _is_missing_value
 from lerna._internal.utils import _locate
 from lerna.errors import InstantiationException
 from lerna.types import ConvertMode
@@ -352,7 +353,7 @@ def _validate_callsite_override(value: Any, path: tuple[Any, ...]) -> None:
 
     raw_value = value._value() if isinstance(value, Node) else value
     full_key = ".".join(str(component.value if isinstance(component, Enum) else component) for component in path)
-    if isinstance(raw_value, str) and raw_value == "???":
+    if _is_missing_value(raw_value):
         raise InstantiationException(f"Call-site override '{full_key}' cannot be an OmegaConf missing value. Pass a concrete runtime value instead.")
     if isinstance(raw_value, str) and "${" in raw_value:
         raise InstantiationException(f"Call-site override '{full_key}' cannot be an OmegaConf interpolation. Pass a concrete runtime value instead.")
@@ -654,7 +655,7 @@ def _get_effective_control(
 
 def _is_missing_parameter(node: Any, overrides: ConfigOverlay | None, key: str) -> bool:
     if overrides is not None and key in overrides:
-        return isinstance(overrides[key], str) and overrides[key] == "???"
+        return _is_missing_value(overrides[key])
     return OmegaConf.is_missing(node, key)
 
 
