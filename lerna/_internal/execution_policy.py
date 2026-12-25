@@ -11,7 +11,7 @@ import os
 import sys
 import types
 from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from contextvars import Context, ContextVar
 from textwrap import dedent
 from typing import (
@@ -1187,6 +1187,19 @@ def _with_full_key(message: str, full_key: str) -> str:
     return f"{message}\nfull_key: {full_key}" if full_key else message
 
 
+def _add_full_key_note(error: BaseException, full_key: str) -> None:
+    if full_key:
+        note = f"full_key: {full_key}"
+        add_note = getattr(BaseException, "add_note", None)
+        if add_note is not None:
+            try:
+                if note not in getattr(error, "__notes__", ()):
+                    add_note(error, note)
+            except BaseException:  # noqa: BLE001, S110
+                # Annotation must not replace the original target failure.
+                pass
+
+
 def _get_target_name_for_check(target: str | type | Callable[..., Any]) -> str:
     if isinstance(target, str):
         return target
@@ -1618,7 +1631,6 @@ class _DeferredTarget(functools.partial):  # type: ignore[type-arg]
     _hydra_full_key: str
     _hydra_execution_whitelist: NormalizedExecutionWhitelist
     _hydra_execution_policy: _ExecutionPolicySnapshot | None = None
-    _hydra_call_context: Callable[["_DeferredTarget", tuple[Any, ...], dict[str, Any]], Any] | None = None
 
     def __copy__(self) -> "_DeferredTarget":
         copied = type(self)(
@@ -1658,31 +1670,32 @@ class _DeferredTarget(functools.partial):  # type: ignore[type-arg]
             return self._call_with_execution_policy(*args, **kwargs)
 
     def _call_with_execution_policy(self, *args: Any, **kwargs: Any) -> Any:
-        context = self._hydra_call_context(self, args, kwargs) if self._hydra_call_context is not None else nullcontext()
-        with context:
-            effective_target, effective_args, effective_kwargs = _authorize_target_invocation(
-                self,
-                args,
-                kwargs,
-                self._hydra_full_key,
-                self._hydra_execution_whitelist,
-            )
-            discovery_path = _authorize_discovery_path(
-                effective_target,
-                effective_args,
-                effective_kwargs,
-                self._hydra_full_key,
-                self._hydra_execution_whitelist,
-            )
+        effective_target, effective_args, effective_kwargs = _authorize_target_invocation(
+            self,
+            args,
+            kwargs,
+            self._hydra_full_key,
+            self._hydra_execution_whitelist,
+        )
+        discovery_path = _authorize_discovery_path(
+            effective_target,
+            effective_args,
+            effective_kwargs,
+            self._hydra_full_key,
+            self._hydra_execution_whitelist,
+        )
+        try:
             result = super().__call__(*args, **kwargs)
-            return _mediate_target_result(
-                result,
-                discovery_path or self._hydra_resolved_from,
-                self._hydra_full_key,
-                self._hydra_execution_whitelist,
-                discovery_path=discovery_path,
-                call_context=self._hydra_call_context,
-            )
+        except Exception as error:
+            _add_full_key_note(error, self._hydra_full_key)
+            raise
+        return _mediate_target_result(
+            result,
+            discovery_path or self._hydra_resolved_from,
+            self._hydra_full_key,
+            self._hydra_execution_whitelist,
+            discovery_path=discovery_path,
+        )
 
 
 def _mediate_target_result(
@@ -1692,11 +1705,9 @@ def _mediate_target_result(
     execution_whitelist: NormalizedExecutionWhitelist,
     *,
     discovery_path: str | None = None,
-    call_context: Callable[[_DeferredTarget, tuple[Any, ...], dict[str, Any]], Any] | None = None,
 ) -> Any:
     """Authorize callable results and keep deferred partial results mediated."""
-    guard_returned_partial = call_context is not None and type(result) is functools.partial
-    if execution_whitelist is UNSAFE_DISABLE_EXECUTION_CHECKS and not guard_returned_partial:
+    if execution_whitelist is UNSAFE_DISABLE_EXECUTION_CHECKS:
         return result
 
     if isinstance(result, functools.partial) and type(result) is not _DeferredTarget:
@@ -1718,7 +1729,6 @@ def _mediate_target_result(
         deferred._hydra_full_key = full_key
         deferred._hydra_execution_whitelist = execution_whitelist
         deferred._hydra_execution_policy = _get_active_execution_policy()
-        deferred._hydra_call_context = call_context
         result = deferred
 
     _reject_protected_result(result, resolved_from, full_key, execution_whitelist)

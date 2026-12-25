@@ -12,6 +12,7 @@ from omegaconf import DictConfig, ListConfig, OmegaConf
 
 from lerna import MissingConfigException
 from lerna._internal.config_repository import IConfigRepository
+from lerna._internal.omegaconf_compat import _HAS_MISSING_LITERALS, _matches_deletion
 from lerna.core.config_store import ConfigStore
 from lerna.core.default_element import (
     ConfigDefault,
@@ -90,6 +91,15 @@ class Overrides:
             is_unambiguous_config_path = is_config and "/" in override.key_or_group
             value = override.value()
             is_dict = isinstance(override.value(), dict)
+            if _HAS_MISSING_LITERALS and is_group and isinstance(value, (str, list)):
+                value_config = OmegaConf.create({"value": value})
+                value_node = value_config._get_node("value")
+                assert value_node is not None
+                if isinstance(value, list):
+                    assert isinstance(value_node, ListConfig)
+                    value = list(value_node._iter_ex(resolve=False))
+                else:
+                    value = value_node._value()
             if override.is_delete() and (is_group or is_unambiguous_config_path):
                 key = override.get_key_element()[1:]
                 if is_group:
@@ -369,7 +379,7 @@ class Overrides:
                 deletion = self.deletions[key]
                 if deletion.name is None:
                     return True
-                return deletion.name == default.get_name()
+                return _matches_deletion(default.get_name(), deletion.name)
         elif isinstance(default, ConfigDefault):
             key = default.get_config_path()
             if key in self.deletions:
@@ -476,7 +486,8 @@ def _check_not_missing(
     skip_missing: bool,
 ) -> bool:
     path = default.get_config_path()
-    if path.endswith("???"):
+    missing = default.is_missing() if _HAS_MISSING_LITERALS else path.endswith("???")
+    if missing:
         if skip_missing:
             return True
         if isinstance(default, GroupDefault):
@@ -720,6 +731,7 @@ def _create_defaults_tree_impl(
                     assert d.group is not None
                     node = ConfigDefault(
                         path=d.group + "/" + item,
+                        _name=item,
                         package=d.package,
                         optional=d.is_optional(),
                     )

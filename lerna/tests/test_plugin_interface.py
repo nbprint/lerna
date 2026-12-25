@@ -4,6 +4,7 @@ import sys
 import warnings
 from typing import Any
 
+from omegaconf import OmegaConf
 from pytest import MonkeyPatch, mark, raises, warns
 
 from lerna.core.config_search_path import ConfigSearchPath
@@ -76,6 +77,12 @@ class ExternalLauncher(Launcher):
 
     def launch(self, job_overrides: Any, initial_job_idx: int) -> Any:
         return []
+
+
+class ImportFailingLauncher(ExternalLauncher):
+    def __init__(self) -> None:
+        super().__init__()
+        raise ImportError("optional dependency unavailable")
 
 
 def _import_module_without_plugin_namespaces() -> Any:
@@ -157,3 +164,13 @@ def test_plugin_outside_namespace_packages_is_allowed(hydra_restore_singletons: 
     """Hydra 1.4 dropped the lerna_plugins/hydra_plugins package requirement."""
     Plugins.instance().register(ExternalLauncher)
     assert ExternalLauncher in Plugins.instance().discover(Launcher)
+
+
+def test_plugin_constructor_import_error_is_preserved(
+    hydra_restore_singletons: Any,
+) -> None:
+    plugins = Plugins.instance()
+    plugins.register(ImportFailingLauncher)
+
+    with raises(ImportError, match="^optional dependency unavailable$"):
+        plugins._instantiate(OmegaConf.create({"_target_": f"{ImportFailingLauncher.__module__}.{ImportFailingLauncher.__qualname__}"}))
