@@ -489,7 +489,7 @@ class TestMergeSelectUpdate:
 
     def test_to_yaml(self) -> None:
         cfg = OmegaConf.create({"b": {"y": 1, "x": "2"}, "a": [1, "???", "${b.y}"]})
-        assert OmegaConf.to_yaml(cfg) == "b:\n  y: 1\n  x: '2'\na:\n- 1\n- ???\n- ${b.y}\n"
+        assert OmegaConf.to_yaml(cfg) == "b:\n  'y': 1\n  x: '2'\na:\n- 1\n- ???\n- ${b.y}\n"
         assert OmegaConf.to_yaml(cfg, sort_keys=True).startswith("a:\n")
 
 
@@ -564,6 +564,105 @@ db:
         cfg = OmegaConf.from_yaml(yaml_str)
         assert cfg["name"] == "Alice"
         assert cfg["greeting"] == "Alice"
+
+
+class TestYaml:
+    """YAML is read and written the way omegaconf does it with PyYAML."""
+
+    def test_yaml_11_scalars(self) -> None:
+        cfg = OmegaConf.create("a: yes\nb: off\nc: 017\nd: 1_000\ne: 1:30\nf: 1e3\ng: 0x1F\nh: ~\ni: .inf")
+        assert OmegaConf.to_container(cfg) == {
+            "a": True,
+            "b": False,
+            "c": 15,
+            "d": 1000,
+            "e": 90,
+            "f": 1000.0,
+            "g": 31,
+            "h": None,
+            "i": float("inf"),
+        }
+        assert isinstance(cfg.f, float)
+
+    def test_strings_stay_strings(self) -> None:
+        cfg = OmegaConf.create("a: y\nb: 09\nc: 0o17\nd: 2001-01-01\ne: 'yes'\nf: \"1\"")
+        assert OmegaConf.to_container(cfg) == {"a": "y", "b": "09", "c": "0o17", "d": "2001-01-01", "e": "yes", "f": "1"}
+
+    def test_merge_keys(self) -> None:
+        cfg = OmegaConf.create("base: &base {a: 1, b: 2}\nchild:\n  <<: *base\n  b: 3\n")
+        assert OmegaConf.to_container(cfg.child) == {"a": 1, "b": 3}
+
+    def test_document_root(self) -> None:
+        assert OmegaConf.to_container(OmegaConf.create("")) == {}
+        assert OmegaConf.to_container(OmegaConf.create("abc")) == {"abc": None}
+        assert OmegaConf.to_container(OmegaConf.create("- a\n- 1")) == ["a", 1]
+
+    @pytest.mark.parametrize(
+        "text, message",
+        [
+            ("a: 1\na: 2", "found duplicate key a"),
+            ("a: [1, 2", None),
+            ("a: 1\n---\nb: 2", "expected a single document"),
+            ("a: !custom 1", "could not determine a constructor for the tag '!custom'"),
+            ("[1, 2]: 3", "found unhashable key"),
+        ],
+    )
+    def test_invalid_yaml(self, text: str, message: Any) -> None:
+        import yaml
+
+        with pytest.raises(yaml.YAMLError, match=message):
+            OmegaConf.create(text)
+
+    @pytest.mark.parametrize(
+        "data",
+        [
+            {"n": None, "t": True, "i": -3, "f": 1.5, "big": 1e20, "small": 1.5e-05, "inf": float("inf"), "s": "text"},
+            ["yes", "y", "1", "1e3", "1_0", "", "null", "~", "2001-01-01", "a: b", " lead", "#c", "- x", "a:b", "é"],
+            ["a\tb", "bell\x07", "trail \n", "one\ntwo", "it's", 'say "hi"', "\U0001f600"],
+            {"a": [1, [2, 3], {"b": [], "c": {}}], "d": {"e": [{"f": 1, "g": [2]}]}},
+            {2: "a", True: "b", 1.5: "c", "": "d", "multi\nline": "e", "k" * 123: "f", "k" * 122: "g"},
+            {"a": "word " * 30, "b": ["word " * 30 + "it's"], "c": {"d": "word " * 30 + "\ttab"}},
+            {},
+            [],
+        ],
+    )
+    @pytest.mark.parametrize("sort_keys", [False, True])
+    def test_to_yaml_matches_omegaconf(self, data: Any, sort_keys: bool) -> None:
+        import omegaconf
+        import yaml
+
+        c_dumper = getattr(yaml, "CDumper", None)
+        if c_dumper is not None and issubclass(omegaconf._utils.get_omega_conf_dumper(), c_dumper):
+            pytest.skip("omegaconf 2.4 writes YAML with libyaml, which formats some scalars differently")
+        vanilla = omegaconf.OmegaConf
+        expected = vanilla.to_yaml(vanilla.create(data), sort_keys=sort_keys)
+        assert OmegaConf.to_yaml(OmegaConf.create(data), sort_keys=sort_keys) == expected
+        assert OmegaConf.to_container(OmegaConf.create(expected)) == vanilla.to_container(vanilla.create(expected))
+
+    def test_save_and_load_path(self, tmp_path: Any) -> None:
+        cfg = OmegaConf.create({"a": 1, "b": {"c": "${a}"}, "l": ["yes", 2.5]})
+        path = tmp_path / "cfg.yaml"
+        OmegaConf.save(cfg, path)
+        assert path.read_text() == "a: 1\nb:\n  c: ${a}\nl:\n- 'yes'\n- 2.5\n"
+        assert OmegaConf.to_container(OmegaConf.load(path)) == OmegaConf.to_container(cfg)
+        assert OmegaConf.to_container(OmegaConf.load(str(path))) == OmegaConf.to_container(cfg)
+        OmegaConf.save(cfg, str(path), resolve=True)
+        assert OmegaConf.load(path).b.c == 1
+
+    def test_save_and_load_file_object(self) -> None:
+        import io
+
+        cfg = OmegaConf.create({"a": [1, 2]})
+        buffer = io.StringIO()
+        OmegaConf.save(cfg, buffer)
+        assert buffer.getvalue() == "a:\n- 1\n- 2\n"
+        buffer.seek(0)
+        assert OmegaConf.to_container(OmegaConf.load(buffer)) == {"a": [1, 2]}
+        assert OmegaConf.to_container(OmegaConf.load(io.BytesIO(b"a: yes"))) == {"a": True}
+        with pytest.raises(TypeError, match="Unexpected file type"):
+            OmegaConf.load(5)
+        with pytest.raises(TypeError, match="Unexpected file type"):
+            OmegaConf.save(cfg, 5)
 
 
 class TestFlags:

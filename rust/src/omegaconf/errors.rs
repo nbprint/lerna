@@ -16,6 +16,8 @@ pub enum ErrorKind {
     /// A list indexed with something that is not an integer, a plain `TypeError`.
     Type,
     ConfigValue,
+    /// Malformed YAML, or YAML that cannot become a config. `yaml.YAMLError` in Python.
+    Yaml,
     GrammarParse,
     InterpolationResolution,
     UnsupportedInterpolationType,
@@ -48,6 +50,7 @@ impl ErrorKind {
             ErrorKind::ConfigIndex => "ConfigIndexError",
             ErrorKind::Type => "TypeError",
             ErrorKind::ConfigValue => "ConfigValueError",
+            ErrorKind::Yaml => "YAMLError",
             ErrorKind::GrammarParse => "GrammarParseError",
             ErrorKind::InterpolationResolution => "InterpolationResolutionError",
             ErrorKind::UnsupportedInterpolationType => "UnsupportedInterpolationType",

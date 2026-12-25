@@ -11,7 +11,8 @@ use super::errors::{ErrorKind, OmegaConfError, Result};
 use super::flags::Flags;
 use super::grammar;
 use super::text::{float_repr, parse_float, parse_int, py_repr};
-use crate::config::{parse_yaml, ConfigDict, ConfigValue};
+use super::yaml;
+use crate::config::{ConfigDict, ConfigValue};
 
 /// A handle to a node of a [`Config`]. It is only meaningful for the config that
 /// returned it.
@@ -211,12 +212,9 @@ impl Config {
         Ok(config)
     }
 
-    /// Create a config from a YAML document. An empty document is an empty dict.
+    /// Create a config from a YAML document, read as `OmegaConf.create` reads a string.
     pub fn from_yaml(yaml: &str) -> Result<Self> {
-        match parse_yaml(yaml).map_err(|e| err(ErrorKind::ConfigValue, e.to_string()))? {
-            ConfigValue::Null => Self::new(ConfigValue::Dict(ConfigDict::new())),
-            value => Self::new(value),
-        }
+        Self::new(yaml::load_root(yaml)?)
     }
 
     pub fn root(&self) -> NodeId {
@@ -699,11 +697,10 @@ impl Config {
         }
     }
 
-    /// Dump a node as YAML.
+    /// Dump a node as YAML, formatted as `OmegaConf.to_yaml` formats it.
     pub fn to_yaml(&self, id: NodeId, resolve: bool, sort_keys: bool) -> Result<String> {
         let value = self.to_container(id, resolve, false)?;
-        serde_yaml::to_string(&to_yaml_value(&value, sort_keys))
-            .map_err(|e| err(ErrorKind::ConfigValue, e.to_string()))
+        Ok(yaml::dump(&value, sort_keys))
     }
 }
 
@@ -712,40 +709,6 @@ fn children(content: &Content) -> Vec<NodeId> {
         Content::Dict(map) => map.values().copied().collect(),
         Content::List(items) => items.clone(),
         _ => Vec::new(),
-    }
-}
-
-fn to_yaml_value(value: &ConfigValue, sort_keys: bool) -> serde_yaml::Value {
-    match value {
-        ConfigValue::Null => serde_yaml::Value::Null,
-        ConfigValue::Bool(b) => (*b).into(),
-        ConfigValue::Int(i) => (*i).into(),
-        ConfigValue::Float(f) => (*f).into(),
-        ConfigValue::String(text) | ConfigValue::Interpolation(text) => text.as_str().into(),
-        ConfigValue::Missing => "???".into(),
-        ConfigValue::List(items) => serde_yaml::Value::Sequence(
-            items
-                .iter()
-                .map(|item| to_yaml_value(item, sort_keys))
-                .collect(),
-        ),
-        ConfigValue::Dict(dict) => {
-            let mut keys: Vec<&str> = dict.keys().collect();
-            if sort_keys {
-                keys.sort_unstable();
-            }
-            let mut mapping = serde_yaml::Mapping::new();
-            for key in keys {
-                let yaml_key = match dict.typed_key(key) {
-                    Some(typed) => to_yaml_value(typed, sort_keys),
-                    None => key.into(),
-                };
-                if let Some(item) = dict.get(key) {
-                    mapping.insert(yaml_key, to_yaml_value(item, sort_keys));
-                }
-            }
-            serde_yaml::Value::Mapping(mapping)
-        }
     }
 }
 
@@ -946,11 +909,11 @@ mod tests {
         let cfg = config("b: {y: 1, x: '2'}\na:\n- 1\n- ???\n- ${b.y}");
         assert_eq!(
             cfg.to_yaml(cfg.root(), false, false).unwrap(),
-            "b:\n  y: 1\n  x: '2'\na:\n- 1\n- ???\n- ${b.y}\n"
+            "b:\n  'y': 1\n  x: '2'\na:\n- 1\n- ???\n- ${b.y}\n"
         );
         assert_eq!(
             cfg.to_yaml(cfg.root(), true, true).unwrap(),
-            "a:\n- 1\n- ???\n- 1\nb:\n  x: '2'\n  y: 1\n"
+            "a:\n- 1\n- ???\n- 1\nb:\n  x: '2'\n  'y': 1\n"
         );
     }
 }

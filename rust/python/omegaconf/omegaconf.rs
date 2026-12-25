@@ -2,8 +2,9 @@
 //! OmegaConf main API bindings
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 
-use pyo3::exceptions::{PyIOError, PyNotImplementedError};
+use pyo3::exceptions::{PyIOError, PyNotImplementedError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyString, PyTuple};
 
@@ -109,6 +110,12 @@ fn to_config(obj: &Bound<'_, PyAny>) -> PyResult<Config> {
 #[pyclass(name = "OmegaConf")]
 pub struct PyOmegaConf;
 
+/// The path of a file given as a `str` or a `pathlib.Path`.
+fn file_path(file: &Bound<'_, PyAny>) -> PyResult<PathBuf> {
+    file.extract()
+        .map_err(|_| PyTypeError::new_err("Unexpected file type"))
+}
+
 #[pymethods]
 impl PyOmegaConf {
     /// Create a config from a dict, a list, a YAML string or another config.
@@ -131,12 +138,43 @@ impl PyOmegaConf {
         new_config(py, Config::from_yaml(yaml).map_err(to_py_err)?)
     }
 
-    /// Create a config from a YAML file.
+    /// Create a config from a YAML file, given as a path or an open file.
     #[staticmethod]
-    fn load(py: Python<'_>, path: &str) -> PyResult<Py<PyAny>> {
-        let yaml = std::fs::read_to_string(path)
-            .map_err(|e| PyIOError::new_err(format!("Failed to read '{path}': {e}")))?;
+    fn load(py: Python<'_>, file_: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        let yaml = if file_.hasattr("read")? {
+            let content = file_.call_method0("read")?;
+            match content.extract::<String>() {
+                Ok(text) => text,
+                Err(_) => String::from_utf8(content.extract::<Vec<u8>>()?)
+                    .map_err(|e| PyValueError::new_err(e.to_string()))?,
+            }
+        } else {
+            let path = file_path(file_)?;
+            std::fs::read_to_string(&path).map_err(|e| {
+                PyIOError::new_err(format!("Failed to read '{}': {e}", path.display()))
+            })?
+        };
         new_config(py, Config::from_yaml(&yaml).map_err(to_py_err)?)
+    }
+
+    /// Write a config as YAML to a path or an open file.
+    #[staticmethod]
+    #[pyo3(signature = (config, f, resolve=false))]
+    fn save(
+        py: Python<'_>,
+        config: &Bound<'_, PyAny>,
+        f: &Bound<'_, PyAny>,
+        resolve: bool,
+    ) -> PyResult<()> {
+        let yaml = Self::to_yaml(py, config, resolve, false)?;
+        if f.hasattr("write")? {
+            f.call_method1("write", (yaml,))?;
+            f.call_method0("flush")?;
+            return Ok(());
+        }
+        let path = file_path(f)?;
+        std::fs::write(&path, yaml)
+            .map_err(|e| PyIOError::new_err(format!("Failed to write '{}': {e}", path.display())))
     }
 
     /// Whether the value at `key` is missing, directly or through an interpolation.
