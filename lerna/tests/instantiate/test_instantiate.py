@@ -21,6 +21,7 @@ from typing import Any, cast
 from unittest.mock import NonCallableMock
 
 from omegaconf import MISSING, AnyNode, DictConfig, ListConfig, MissingMandatoryValue, OmegaConf
+from omegaconf._utils import is_supported_union_annotation
 from omegaconf.errors import ReadonlyConfigError, UnsupportedValueType, ValidationError
 from pytest import MonkeyPatch, fixture, mark, param, raises, skip, warns
 
@@ -708,6 +709,25 @@ class ConfigMutationProbe:
             raise RuntimeError("expected failure")
 
 
+requires_structured_union = mark.skipif(not is_supported_union_annotation(TreeConf | int), reason="OmegaConf lacks structured union support")
+
+
+@requires_structured_union
+def test_union_argument_is_readonly_during_instantiation(instantiate_func: Any) -> None:
+    @dataclass
+    class Config:
+        _target_: str = f"{__name__}.ConfigMutationProbe"
+        _recursive_: bool = False
+        payload: TreeConf | int = field(default_factory=lambda: TreeConf(value=10))
+
+    cfg = OmegaConf.structured(Config)
+    OmegaConf.set_readonly(cfg.payload, False)
+    result = instantiate_func(cfg)
+    assert result.mutation_blocked
+    assert cfg.payload.value == 10
+    assert not OmegaConf.is_readonly(cfg.payload)
+
+
 def test_no_override_config_readonly_is_restored_after_failure(
     instantiate_func: Any,
 ) -> None:
@@ -799,6 +819,34 @@ def test_instantiate_adam_conf_with_convert(instantiate_func: Any) -> None:
     assert res.eps == expected.eps
     assert res.weight_decay == expected.weight_decay
     assert res.amsgrad == expected.amsgrad
+
+
+@fixture
+def union_config() -> DictConfig:
+    @dataclass
+    class Config:
+        _target_: str = "lerna.tests.instantiate.ArgsClass"
+        base: int = 10
+        node: TreeConf | int = field(default_factory=lambda: TreeConf(value="${base}"))
+        alias: TreeConf | int = "${node}"  # type: ignore[assignment]
+
+    return OmegaConf.structured(Config)
+
+
+@requires_structured_union
+def test_union_member_keeps_parent_context(instantiate_func: Any, union_config: DictConfig) -> None:
+    result = instantiate_func(union_config.node, left={"value": 2})
+    assert result == Tree(value=10, left=Tree(value=2))
+    assert union_config.node.left is None
+
+
+@requires_structured_union
+@mark.parametrize("key", ["node", "alias"])
+def test_mapping_override_merges_union_target(instantiate_func: Any, union_config: DictConfig, key: str) -> None:
+    result = instantiate_func(union_config, **{key: {"value": 20}})
+    assert result.kwargs[key] == Tree(value=20)
+    assert union_config.node.value == 10
+    assert OmegaConf.is_interpolation(union_config, "alias")
 
 
 def test_dict_override_merges_structured_config_fields(
