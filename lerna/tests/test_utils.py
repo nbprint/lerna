@@ -242,7 +242,7 @@ class TestRunAndReport:
         with raises(SystemExit, match="1"), patch("sys.stderr", new=mock_stderr):
             run_and_report(fail)
 
-        assert mock_stderr.getvalue() == f"bad config{os.linesep}\nSet the environment variable HYDRA_FULL_ERROR=1 for a complete stack trace.\n"
+        assert mock_stderr.getvalue() == f"bad config{os.linesep}"
 
     def test_compact_exception_from_application_has_traceback(self) -> None:
         root = Path(__file__).resolve().parent.parent.parent
@@ -265,7 +265,6 @@ class TestRunAndReport:
         assert "Traceback (most recent call last):" in output
         assert "in user_task" in output
         assert "ConfigCompositionException: bad config" in output
-        assert output.endswith("\nSet the environment variable HYDRA_FULL_ERROR=1 for a complete stack trace.\n")
 
     def test_instantiation_error_under_debugger_is_unmodified(self) -> None:
         error = InstantiationException("bad target")
@@ -739,7 +738,6 @@ class TestRunAndReport:
         assert "in user_lerna_utils" in stderr_output
         assert "in user_target" in stderr_output
         assert "in lerna_call" not in stderr_output
-        assert stderr_output.endswith("\nSet the environment variable HYDRA_FULL_ERROR=1 for a complete stack trace.\n")
 
     def test_simplified_traceback_failure(self) -> None:
         """

@@ -678,8 +678,10 @@ def test_multirun_with_free_override(
         assert sweep.returns is not None and len(sweep.returns[0]) == 2
         assert sweep.returns[0][0].overrides == ["+free_group=opt1"]
         assert sweep.returns[0][0].cfg == {"group_opt1": True, "free_group_opt1": True}
+        assert sweep.returns[0][0].hydra_cfg.hydra.job.id == "0"
         assert sweep.returns[0][1].overrides == ["+free_group=opt2"]
         assert sweep.returns[0][1].cfg == {"group_opt1": True, "free_group_opt2": True}
+        assert sweep.returns[0][1].hydra_cfg.hydra.job.id == "1"
 
 
 @mark.parametrize(
@@ -1217,9 +1219,7 @@ def test_module_run(tmpdir: Any, directory: str, file: str, module: str, error: 
                 Ambiguous value for argument 'test\.param=1,2'
                 1\. To use it as a list, use key=\[value1,value2\]
                 2\. To use it as string, quote the value: key=\\'value1,value2\\'
-                3\. To sweep over it, add --multirun to your command line
-
-                Set the environment variable HYDRA_FULL_ERROR=1 for a complete stack trace\."""
+                3\. To sweep over it, add --multirun to your command line"""
             ).strip(),
             id="run:choice_sweep",
         ),
@@ -1231,9 +1231,7 @@ def test_module_run(tmpdir: Any, directory: str, file: str, module: str, error: 
                 Error merging override test.param=\[1,2\]
                 Value '\[1, 2\]'( of type 'list')? could not be converted to Integer
                     full_key: test\.param
-                    object_type=TestConfig
-
-                Set the environment variable HYDRA_FULL_ERROR=1 for a complete stack trace\."""
+                    object_type=TestConfig"""
             ).strip(),
             id="run:list_value",
         ),
@@ -1260,6 +1258,42 @@ def test_multirun_structured_conflict(tmpdir: Any, overrides: list[str], error: 
     else:
         ret, _err = run_python_script(cmd)
         assert ret == expected
+
+
+@mark.parametrize(
+    "config_path,config_name,expected",
+    [
+        param(
+            "../../../test_utils/configs",
+            "unspecified_mandatory_default",
+            "In 'unspecified_mandatory_default': You must specify 'group1'",
+            id="mandatory",
+        ),
+        param(
+            "../../defaults_list/data",
+            "error_changing_group",
+            "Conflicting choices: 'file2' from 'error_changing_group' and 'file1' from 'error_changing_group'",
+            id="conflict",
+        ),
+        param(
+            "../../../test_utils/configs",
+            "defaults_not_list",
+            "Invalid defaults list in 'defaults_not_list', defaults must be a list",
+            id="malformed",
+        ),
+    ],
+)
+def test_composition_error_cli_is_compact_and_located(config_path: str, config_name: str, expected: str) -> None:
+    err = run_with_error(
+        [
+            "lerna/tests/test_apps/simple_app/my_app.py",
+            f"--config-path={config_path}",
+            f"--config-name={config_name}",
+            "--cfg=job",
+        ]
+    )
+    assert expected in err
+    assert "Traceback (most recent call last)" not in err
 
 
 @mark.parametrize(
@@ -1394,7 +1428,6 @@ def test_app_with_error_exception_sanitized(tmpdir: Any, monkeypatch: Any) -> No
     assert "omegaconf.errors.ConfigAttributeError: Key 'foo' is not in struct" in ret
     assert "full_key: foo" in ret
     assert re.search(r"object_type=dict" + suggestion_suffix, ret)
-    assert ret.endswith("Set the environment variable HYDRA_FULL_ERROR=1 for a complete stack trace.")
 
 
 def test_hydra_to_job_config_interpolation(tmpdir: Any) -> Any:
@@ -1482,8 +1515,6 @@ class TestTaskRunnerLogging:
                 1 / 0(
                 ~~\^~~)?
             ZeroDivisionError: division by zero
-
-            Set the environment variable HYDRA_FULL_ERROR=1 for a complete stack trace\.
             """
         ).strip()
     ],
@@ -1513,7 +1544,6 @@ def test_job_exception_full_error(tmpdir: Any) -> None:
     )
 
     assert "ZeroDivisionError: division by zero" in ret
-    assert "Set the environment variable HYDRA_FULL_ERROR=1" not in ret
 
 
 @mark.parametrize(
@@ -1781,8 +1811,6 @@ def test_frozen_primary_config(tmpdir: Path, overrides: list[str], expected: str
                     deprecation_warning\("Feature FooBar is deprecated"\)(\n    [~\^]+)?
                   File ".*Hydra frames hidden", line 1, in omitted
                 lerna\.errors\.HydraDeprecationError: Feature FooBar is deprecated
-
-                Set the environment variable HYDRA_FULL_ERROR=1 for a complete stack trace\.$
                 """
             ).strip(),
             id="deprecation_error",
@@ -1942,8 +1970,6 @@ def test_hydra_resolver_in_output_dir(tmpdir: Path, multirun: bool) -> None:
                 1. To use it as a list, use key=[value1,value2]
                 2. To use it as string, quote the value: key=\\'value1,value2\\'
                 3. To sweep over it, add --multirun to your command line
-
-                Set the environment variable HYDRA_FULL_ERROR=1 for a complete stack trace.
                 """
             ),
             True,

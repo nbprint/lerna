@@ -1491,6 +1491,7 @@ impl OverrideParser {
 
     /// Parse a function call that can accept sweep-returning functions as arguments
     fn parse_function_call_with_sweep_args(&mut self, name: &str) -> ParseResult<OverrideValue> {
+        let call_start = self.pos;
         // Consume opening paren
         if !self.consume('(') {
             return Err(ParseError {
@@ -1503,6 +1504,8 @@ impl OverrideParser {
         let mut args: Vec<ParsedElement> = Vec::new();
         let mut kwargs: Vec<(String, ParsedElement)> = Vec::new();
         let mut nested_sweep: Option<OverrideValue> = None;
+        // Number of positional arguments that precede the nested sweep
+        let mut sweep_arg_index: Option<usize> = None;
         self.skip_whitespace();
 
         if self.peek() != Some(')') {
@@ -1534,6 +1537,7 @@ impl OverrideParser {
                                         // Store as kwarg referencing sweep
                                         if ident == "sweep" || ident == "list" {
                                             nested_sweep = Some(sweep);
+                                            sweep_arg_index = Some(args.len());
                                         }
                                         // continue to next argument
                                     } else {
@@ -1572,6 +1576,7 @@ impl OverrideParser {
                                     | OverrideValue::IntervalSweep(_)
                                     | OverrideValue::GlobChoiceSweep(_) => {
                                         nested_sweep = Some(sweep);
+                                        sweep_arg_index = Some(args.len());
                                     }
                                     OverrideValue::Element(elem) => {
                                         // Cast function with single arg returned element, add to args
@@ -1622,6 +1627,11 @@ impl OverrideParser {
                 position: self.pos,
             });
         }
+        let call_source = format!(
+            "{}{}",
+            name,
+            self.input[call_start..self.pos].iter().collect::<String>()
+        );
 
         // Handle shuffle and sort with potential nested sweep
         match name {
@@ -1755,64 +1765,48 @@ impl OverrideParser {
             }
             "tag" => {
                 // tag(tag1, tag2, ..., sweep) - add tags to the sweep
-                if let Some(sweep) = nested_sweep {
-                    // Collect all tags from args
-                    let tags: std::collections::HashSet<String> = args
-                        .iter()
-                        .filter_map(|a| a.as_str().map(|s| s.to_string()))
-                        .collect();
-
-                    match sweep {
-                        OverrideValue::ChoiceSweep(mut cs) => {
-                            cs.tags = tags;
-                            Ok(OverrideValue::ChoiceSweep(cs))
-                        }
-                        OverrideValue::IntervalSweep(mut is) => {
-                            is.tags = tags;
-                            Ok(OverrideValue::IntervalSweep(is))
-                        }
-                        OverrideValue::RangeSweep(mut rs) => {
-                            rs.tags = tags;
-                            Ok(OverrideValue::RangeSweep(rs))
-                        }
-                        _ => Err(ParseError {
-                            message: "tag() requires a sweep as final argument".to_string(),
-                            position: self.pos,
-                        }),
+                let tags: std::collections::HashSet<String> = args
+                    .iter()
+                    .filter_map(|a| a.as_str().map(|s| s.to_string()))
+                    .collect();
+                match nested_sweep {
+                    Some(OverrideValue::ChoiceSweep(mut cs))
+                        if sweep_arg_index == Some(args.len()) =>
+                    {
+                        cs.tags = tags;
+                        Ok(OverrideValue::ChoiceSweep(cs))
                     }
-                } else {
-                    // No nested sweep - treat trailing args as sweep elements
-                    // tag(tag1, a, b, c) - creates a ChoiceSweep with tags
-                    if args.len() < 2 {
-                        return Err(ParseError {
-                            message: "tag() requires at least one tag and a sweep or values"
-                                .to_string(),
-                            position: self.pos,
-                        });
+                    Some(OverrideValue::IntervalSweep(mut is))
+                        if sweep_arg_index == Some(args.len()) =>
+                    {
+                        is.tags = tags;
+                        Ok(OverrideValue::IntervalSweep(is))
                     }
-                    // All but last are tags, last is sweep value or we treat multiple values as sweep
-                    let tags: std::collections::HashSet<String> = args[..args.len() - 1]
-                        .iter()
-                        .filter_map(|a| a.as_str().map(|s| s.to_string()))
-                        .collect();
-                    let last = args.last().unwrap().clone();
-
-                    // If last is a list, treat as choice
-                    if let ParsedElement::List(items) = last {
-                        Ok(OverrideValue::ChoiceSweep(ChoiceSweep {
-                            tags,
-                            list: items,
-                            simple_form: false,
-                            shuffle: false,
-                        }))
-                    } else {
-                        // Single value gets wrapped in a choice
-                        Ok(OverrideValue::ChoiceSweep(ChoiceSweep {
-                            tags,
-                            list: vec![last],
-                            simple_form: false,
-                            shuffle: false,
-                        }))
+                    Some(OverrideValue::RangeSweep(mut rs))
+                        if sweep_arg_index == Some(args.len()) =>
+                    {
+                        rs.tags = tags;
+                        Ok(OverrideValue::RangeSweep(rs))
+                    }
+                    _ => {
+                        let last_type = match args.last() {
+                            None | Some(ParsedElement::Null) => "NoneType",
+                            Some(ParsedElement::Bool(_)) => "bool",
+                            Some(ParsedElement::Int(_)) => "int",
+                            Some(ParsedElement::Float(_)) => "float",
+                            Some(ParsedElement::String(_) | ParsedElement::QuotedString(_)) => {
+                                "str"
+                            }
+                            Some(ParsedElement::List(_)) => "list",
+                            Some(ParsedElement::Dict(_)) => "dict",
+                        };
+                        Err(ParseError {
+                            message: format!(
+                                "ValueError while evaluating '{}': Last argument to tag() must be a choice(), range() or interval(), got {}",
+                                call_source, last_type
+                            ),
+                            position: self.pos,
+                        })
                     }
                 }
             }

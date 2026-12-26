@@ -1,13 +1,13 @@
 # Copyright (c) Facebook, Inc. and its affiliates. All Rights Reserved
 import os
 import zipfile
-from importlib import resources
+from importlib import import_module, resources
 from typing import Any
 
 import yaml
 from omegaconf import OmegaConf
 
-from lerna._internal.core_plugins.pkg_helper import pkg_files
+from lerna._internal.core_plugins.pkg_helper import find_package_dir
 from lerna.core.object_type import ObjectType
 from lerna.plugins.config_source import ConfigLoadError, ConfigResult, ConfigSource
 
@@ -53,6 +53,18 @@ class ImportlibResourcesConfigSource(ConfigSource):
             return res.is_dir()
         except AttributeError:
             return False
+
+    def _get_resources(self, load: bool = False) -> Any:
+        if not load:
+            # Probing must not import the package, so walk the import path first
+            package_dir = find_package_dir(self.path)
+            if package_dir is not None:
+                return package_dir
+        package = import_module(self.path)
+        spec = package.__spec__
+        if spec is None or spec.submodule_search_locations is None or spec.origin is None:
+            raise ValueError(f"'{self.path}' is not a regular Python package")
+        return resources.files(package)
 
     def _read_config(self, res: Any) -> ConfigResult:
         try:
@@ -105,7 +117,7 @@ class ImportlibResourcesConfigSource(ConfigSource):
     def load_config(self, config_path: str) -> ConfigResult:
         normalized_config_path = self._normalize_file_name(config_path)
         # Reading a config imports the package as before, so its import side effects still run
-        res = resources.files(self.path).joinpath(normalized_config_path)
+        res = self._get_resources(load=True).joinpath(normalized_config_path)
         if not (self._safe_is_file(res) or self._safe_is_dir(res)):
             raise ConfigLoadError(f"Config not found : {normalized_config_path}")
 
@@ -113,14 +125,14 @@ class ImportlibResourcesConfigSource(ConfigSource):
 
     def available(self) -> bool:
         try:
-            files = pkg_files(self.path)
+            self._get_resources()
         except (ValueError, ModuleNotFoundError, TypeError):
             return False
-        return any(f.name == "__init__.py" and self._safe_is_file(f) for f in files.iterdir())
+        return True
 
     def is_group(self, config_path: str) -> bool:
         try:
-            files = pkg_files(self.path)
+            files = self._get_resources()
         except (ValueError, ModuleNotFoundError, TypeError):
             return False
 
@@ -130,7 +142,7 @@ class ImportlibResourcesConfigSource(ConfigSource):
     def is_config(self, config_path: str) -> bool:
         config_path = self._normalize_file_name(config_path)
         try:
-            files = pkg_files(self.path)
+            files = self._get_resources()
         except (ValueError, ModuleNotFoundError, TypeError):
             return False
         res = files.joinpath(config_path)
@@ -138,7 +150,7 @@ class ImportlibResourcesConfigSource(ConfigSource):
 
     def list(self, config_path: str, results_filter: ObjectType | None) -> list[str]:
         files: list[str] = []
-        for file in pkg_files(self.path).joinpath(config_path).iterdir():
+        for file in self._get_resources().joinpath(config_path).iterdir():
             fname = file.name
             fpath = os.path.join(config_path, fname)
             self._list_add_result(

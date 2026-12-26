@@ -387,8 +387,6 @@ def run_and_report(func: Any) -> Any:
                         sys.stderr.write(str(ex.__cause__) + os.linesep)
                 else:
                     traceback.print_exc()
-                    sys.exit(1)
-                sys.stderr.write("\nSet the environment variable HYDRA_FULL_ERROR=1 for a complete stack trace.\n")
             except Exception as ex2:  # noqa: BLE001
                 sys.stderr.write("An error occurred during Hydra's exception formatting:" + os.linesep + repr(ex2) + os.linesep)
                 raise ex
