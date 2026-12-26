@@ -425,6 +425,7 @@ def _rust_dict_to_override(
         value_type=value_type,
         _value=value,  # ty: ignore[invalid-argument-type]
         package=data.get("package"),
+        is_value_path=data.get("is_value_path", False),
         input_line=data.get("input_line"),
         config_loader=config_loader,
         list_operation=list_operation,

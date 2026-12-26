@@ -10,7 +10,7 @@ from random import shuffle
 from typing import Any, cast
 
 from omegaconf import OmegaConf
-from omegaconf._utils import is_structured_config
+from omegaconf._utils import is_structured_config, split_key
 
 from lerna._internal.grammar.utils import _ESC_QUOTED_STR, escape_special_characters
 from lerna.core.config_loader import ConfigLoader
@@ -181,7 +181,7 @@ class IntervalSweep(Sweep):
             return NotImplemented
 
 
-# Ideally we would use List[ElementType] and Dict[str, ElementType] but Python does not seem
+# Ideally we would use list[ElementType] and dict[str, ElementType] but Python does not seem
 # to support recursive type definitions.
 ElementType = str | int | float | bool | list[Any] | dict[str, Any]
 ParsedElementType = ElementType | QuotedString | None
@@ -228,6 +228,7 @@ class Key:
     # the config-group or config dot-path
     key_or_group: str
     package: str | None = None
+    is_value_path: bool = False
 
 
 @dataclass
@@ -322,6 +323,9 @@ class Override:
     # Package relative to which a defaults-list patch was authored.
     source_package: str | None = None
 
+    # Explicit value-path syntax cannot select a config group.
+    is_value_path: bool = False
+
     def is_delete(self) -> bool:
         """
         :return: True if this override represents a deletion of a config value or config group option
@@ -376,7 +380,7 @@ class Override:
     def sweep_iterator(self, transformer: TransformerType = Transformer.identity) -> Iterator[ElementType]:
         """
         Converts CHOICE_SWEEP, SIMPLE_CHOICE_SWEEP, GLOB_CHOICE_SWEEP and
-        RANGE_SWEEP to a List[Elements] that can be used in the value component
+        RANGE_SWEEP to a list[Elements] that can be used in the value component
         of overrides (the part after the =). A transformer may be provided for
         converting each element to support the needs of different sweepers
         """
@@ -457,6 +461,8 @@ class Override:
 
     def is_hydra_override(self) -> bool:
         kog = self.key_or_group
+        if self.is_value_path:
+            return split_key(kog)[0] == "hydra"
         return kog.startswith(("hydra.", "hydra/"))
 
     def get_key_element(self) -> str:
@@ -480,7 +486,7 @@ class Override:
 
     @staticmethod
     def _get_value_element_as_str(value: ParsedElementType, space_after_sep: bool = False) -> str:
-        # str, QuotedString, int, bool, float, List[Any], Dict[str, Any]
+        # str, QuotedString, int, bool, float, list[Any], dict[str, Any]
         comma = ", " if space_after_sep else ","
         colon = ": " if space_after_sep else ":"
         if value is None:

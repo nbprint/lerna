@@ -210,6 +210,7 @@ impl PyKey {
             inner: RustKey {
                 key_or_group,
                 package,
+                is_value_path: false,
             },
         }
     }

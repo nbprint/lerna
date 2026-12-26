@@ -659,6 +659,7 @@ impl PyOverrideParser {
         // Key
         dict.set_item("key_or_group", &result.key.key_or_group)?;
         dict.set_item("package", result.key.package.as_deref())?;
+        dict.set_item("is_value_path", result.key.is_value_path)?;
 
         // Value type
         let value_type = match &result.value {
