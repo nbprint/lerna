@@ -2199,8 +2199,8 @@ def test_cli_reuses_parsed_overrides(
             assert "hydra.mode=MULTIRUN" in hydra_cfg.overrides.hydra
 
     extra_overrides = [
-        f"hydra.run.dir={tmp_path}",
-        f"hydra.sweep.dir={tmp_path}",
+        f"hydra.run.dir={normalize_path_for_override(tmp_path)}",
+        f"hydra.sweep.dir={normalize_path_for_override(tmp_path)}",
         "hydra.job.chdir=False",
     ]
     overrides = [arg for arg in args if arg != "--multirun"] + extra_overrides
@@ -2284,7 +2284,7 @@ def test_hydra_mode_from_packaged_primary_is_ignored(tmpdir: Path) -> None:
         [
             "lerna/tests/test_apps/app_print_hydra_mode/my_app.py",
             "--config-name=config_packaged_mode",
-            f"hydra.run.dir={tmpdir}",
+            f"hydra.run.dir={normalize_path_for_override(tmpdir)}",
             "hydra.job.chdir=False",
         ]
     )
@@ -2377,7 +2377,7 @@ def test_hydra_mode_from_primary_config(tmpdir: Path) -> None:
             "lerna/tests/test_apps/app_print_hydra_mode/my_app.py",
             "--config-name=config_multirun",
             "x=1,2",
-            f"hydra.sweep.dir={tmpdir}",
+            f"hydra.sweep.dir={normalize_path_for_override(tmpdir)}",
             "hydra.job.chdir=False",
         ]
     )
@@ -2389,7 +2389,7 @@ def test_hydra_mode_from_config_group_is_rejected(tmpdir: Path) -> None:
         [
             "lerna/tests/test_apps/app_print_hydra_mode/my_app.py",
             "--config-name=config_group_mode",
-            f"hydra.run.dir={tmpdir}",
+            f"hydra.run.dir={normalize_path_for_override(tmpdir)}",
         ]
     )
     assert "hydra.mode changed during config composition" in err

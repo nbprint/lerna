@@ -708,7 +708,7 @@ def test_run_job_preserves_task_exception_when_error_logging_fails(hydra_restore
     cfg = config_loader.load_configuration(
         config_name="compose",
         run_mode=RunMode.RUN,
-        overrides=[f"hydra.run.dir={tmp_path}", "hydra.output_subdir=null"],
+        overrides=[f"hydra.run.dir={normalize_path_for_override(tmp_path)}", "hydra.output_subdir=null"],
     )
     result = utils.run_job(
         task_function=task_function,
@@ -751,7 +751,7 @@ def test_run_job_calls_job_end_on_system_exit(hydra_restore_singletons: Any, tmp
     cfg = config_loader.load_configuration(
         config_name="compose",
         run_mode=RunMode.RUN,
-        overrides=[f"hydra.run.dir={tmp_path}", "hydra.output_subdir=null"],
+        overrides=[f"hydra.run.dir={normalize_path_for_override(tmp_path)}", "hydra.output_subdir=null"],
     )
 
     def fail_flushing() -> None:
@@ -797,7 +797,7 @@ def test_run_job_does_not_handoff_job_return_when_job_end_exits(hydra_restore_si
     cfg = config_loader.load_configuration(
         config_name="compose",
         run_mode=RunMode.RUN,
-        overrides=[f"hydra.run.dir={tmp_path}", "hydra.output_subdir=null"],
+        overrides=[f"hydra.run.dir={normalize_path_for_override(tmp_path)}", "hydra.output_subdir=null"],
     )
 
     with raises(SystemExit) as exc_info:
@@ -844,7 +844,7 @@ def test_run_job_propagates_flush_system_exit_after_task_exception(hydra_restore
     cfg = config_loader.load_configuration(
         config_name="compose",
         run_mode=RunMode.RUN,
-        overrides=[f"hydra.run.dir={tmp_path}", "hydra.output_subdir=null"],
+        overrides=[f"hydra.run.dir={normalize_path_for_override(tmp_path)}", "hydra.output_subdir=null"],
     )
 
     with raises(SystemExit) as exc_info:
@@ -891,7 +891,7 @@ def test_run_job_preserves_task_keyboard_interrupt_when_flush_exits(hydra_restor
     cfg = config_loader.load_configuration(
         config_name="compose",
         run_mode=RunMode.RUN,
-        overrides=[f"hydra.run.dir={tmp_path}", "hydra.output_subdir=null"],
+        overrides=[f"hydra.run.dir={normalize_path_for_override(tmp_path)}", "hydra.output_subdir=null"],
     )
 
     with raises(KeyboardInterrupt) as exc_info:
