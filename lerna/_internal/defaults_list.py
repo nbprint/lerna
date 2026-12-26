@@ -67,6 +67,7 @@ class Overrides:
     patch_overrides: list[Override]
 
     known_choices: dict[str, str | None]
+    known_choice_origins: dict[str, str | None]
     known_choices_per_group: dict[str, set[str]]
 
     deletions: dict[str, Deletion]
@@ -81,6 +82,7 @@ class Overrides:
         self._override_parser = OverridesParser.create(config_loader=None)
 
         self.known_choices = {}
+        self.known_choice_origins = {}
         self.known_choices_per_group = {}
 
         for override in overrides_list:
@@ -357,15 +359,28 @@ class Overrides:
                 msg = f"Could not delete '{desc}'. No match in the defaults list"
                 raise ConfigCompositionException(msg)
 
-    def set_known_choice(self, default: InputDefault) -> None:
+    def set_known_choice(self, default: InputDefault, containing_config_path: str | None) -> None:
         if isinstance(default, GroupDefault):
             key = default.get_override_key()
+            origin = "command line" if default.is_external_append() else containing_config_path
             if key not in self.known_choices:
                 self.known_choices[key] = default.get_name()
+                self.known_choice_origins[key] = origin
             else:
                 prev = self.known_choices[key]
                 if default.get_name() != prev:
-                    raise ConfigCompositionException(f"Multiple values for {key}. To override a value use 'override {key}: {prev}'")
+                    previous_origin = self.known_choice_origins[key]
+                    previous_choice = f"'{prev}'"
+                    current_choice = f"'{default.get_name()}'"
+                    if previous_origin is not None:
+                        previous_choice += f" from '{previous_origin}'"
+                    if origin is not None:
+                        current_choice += f" from '{origin}'"
+                    raise ConfigCompositionException(
+                        f"Multiple values for {key}."
+                        f" To override a value use 'override {key}: {prev}'"
+                        f"\nConflicting choices: {previous_choice} and {current_choice}"
+                    )
 
             group = default.get_group_path()
             if group not in self.known_choices_per_group:
@@ -484,6 +499,7 @@ def _check_not_missing(
     repo: IConfigRepository,
     default: InputDefault,
     skip_missing: bool,
+    containing_config_path: str | None,
 ) -> bool:
     path = default.get_config_path()
     missing = default.is_missing() if _HAS_MISSING_LITERALS else path.endswith("???")
@@ -504,6 +520,8 @@ def _check_not_missing(
                 Available options:
                 """
             )
+            if containing_config_path is not None:
+                msg = f"In '{containing_config_path}': {msg}"
             raise ConfigCompositionException(msg + opt_list)
         elif isinstance(default, ConfigDefault):
             raise ValueError(f"Missing ConfigDefault is not supported : {path}")
@@ -640,12 +658,19 @@ def _create_defaults_tree_impl(
         overrides.delete(parent)
         return root
 
-    overrides.set_known_choice(parent)
+    containing_config = root.parent_node()
+    containing_config_path = containing_config.get_config_path() if containing_config is not None and not containing_config.is_virtual() else None
+    overrides.set_known_choice(parent, containing_config_path)
 
     if parent.get_name() is None:
         return root
 
-    if _check_not_missing(repo=repo, default=parent, skip_missing=skip_missing):
+    if _check_not_missing(
+        repo=repo,
+        default=parent,
+        skip_missing=skip_missing,
+        containing_config_path=None if parent.is_external_append() else containing_config_path,
+    ):
         return root
 
     path = parent.get_config_path()

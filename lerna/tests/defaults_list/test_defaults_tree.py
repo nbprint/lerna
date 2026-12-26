@@ -1427,7 +1427,7 @@ def test_name_collision(
                 ConfigCompositionException,
                 match=dedent(
                     """\
-                You must specify 'db', e.g, db=<OPTION>
+                In 'with_missing': You must specify 'db', e.g, db=<OPTION>
                 Available options:"""
                 ),
             ),
@@ -1490,7 +1490,7 @@ def test_name_collision(
                 ConfigCompositionException,
                 match=dedent(
                     """\
-                    You must specify 'group1/group2', e.g, group1/group2=<OPTION>
+                    In 'group1/with_missing': You must specify 'group1/group2', e.g, group1/group2=<OPTION>
                     Available options"""
                 ),
             ),

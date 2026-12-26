@@ -15,6 +15,7 @@ from omegaconf import (
 
 from lerna.core.config_search_path import ConfigSearchPath
 from lerna.core.object_type import ObjectType
+from lerna.errors import ConfigCompositionException
 from lerna.plugins.config_source import ConfigResult, ConfigSource
 
 from ..core.default_element import ConfigDefault, GroupDefault, InputDefault, PatchDefault
@@ -269,9 +270,7 @@ class ConfigRepository(IConfigRepository):
                 type_str = "mapping"
             else:
                 type_str = type(defaults).__name__
-            raise ValueError(  # noqa: TRY004
-                f"Invalid defaults list in '{config_path}', defaults must be a list (got {type_str})"
-            )
+            raise ConfigCompositionException(f"Invalid defaults list in '{config_path}', defaults must be a list (got {type_str})")
 
         return defaults
 
