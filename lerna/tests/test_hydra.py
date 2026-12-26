@@ -1217,9 +1217,7 @@ def test_module_run(tmpdir: Any, directory: str, file: str, module: str, error: 
                 Ambiguous value for argument 'test\.param=1,2'
                 1\. To use it as a list, use key=\[value1,value2\]
                 2\. To use it as string, quote the value: key=\\'value1,value2\\'
-                3\. To sweep over it, add --multirun to your command line
-
-                Set the environment variable HYDRA_FULL_ERROR=1 for a complete stack trace\."""
+                3\. To sweep over it, add --multirun to your command line"""
             ).strip(),
             id="run:choice_sweep",
         ),
@@ -1231,9 +1229,7 @@ def test_module_run(tmpdir: Any, directory: str, file: str, module: str, error: 
                 Error merging override test.param=\[1,2\]
                 Value '\[1, 2\]'( of type 'list')? could not be converted to Integer
                     full_key: test\.param
-                    object_type=TestConfig
-
-                Set the environment variable HYDRA_FULL_ERROR=1 for a complete stack trace\."""
+                    object_type=TestConfig"""
             ).strip(),
             id="run:list_value",
         ),
@@ -1394,7 +1390,6 @@ def test_app_with_error_exception_sanitized(tmpdir: Any, monkeypatch: Any) -> No
     assert "omegaconf.errors.ConfigAttributeError: Key 'foo' is not in struct" in ret
     assert "full_key: foo" in ret
     assert re.search(r"object_type=dict" + suggestion_suffix, ret)
-    assert ret.endswith("Set the environment variable HYDRA_FULL_ERROR=1 for a complete stack trace.")
 
 
 def test_hydra_to_job_config_interpolation(tmpdir: Any) -> Any:
@@ -1482,8 +1477,6 @@ class TestTaskRunnerLogging:
                 1 / 0(
                 ~~\^~~)?
             ZeroDivisionError: division by zero
-
-            Set the environment variable HYDRA_FULL_ERROR=1 for a complete stack trace\.
             """
         ).strip()
     ],
@@ -1513,7 +1506,6 @@ def test_job_exception_full_error(tmpdir: Any) -> None:
     )
 
     assert "ZeroDivisionError: division by zero" in ret
-    assert "Set the environment variable HYDRA_FULL_ERROR=1" not in ret
 
 
 @mark.parametrize(
@@ -1781,8 +1773,6 @@ def test_frozen_primary_config(tmpdir: Path, overrides: list[str], expected: str
                     deprecation_warning\("Feature FooBar is deprecated"\)(\n    [~\^]+)?
                   File ".*Hydra frames hidden", line 1, in omitted
                 lerna\.errors\.HydraDeprecationError: Feature FooBar is deprecated
-
-                Set the environment variable HYDRA_FULL_ERROR=1 for a complete stack trace\.$
                 """
             ).strip(),
             id="deprecation_error",
@@ -1942,8 +1932,6 @@ def test_hydra_resolver_in_output_dir(tmpdir: Path, multirun: bool) -> None:
                 1. To use it as a list, use key=[value1,value2]
                 2. To use it as string, quote the value: key=\\'value1,value2\\'
                 3. To sweep over it, add --multirun to your command line
-
-                Set the environment variable HYDRA_FULL_ERROR=1 for a complete stack trace.
                 """
             ),
             True,
