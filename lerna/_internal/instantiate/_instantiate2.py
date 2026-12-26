@@ -53,8 +53,8 @@ from lerna.errors import InstantiationException
 from lerna.types import ConvertMode
 
 try:
-    from omegaconf._validation_context import _schema_validation
-    from omegaconf.experimental import _validate
+    from omegaconf._validation_context import _schema_validation  # ty: ignore[import-not-found]
+    from omegaconf.experimental import _validate  # ty: ignore[import-not-found]
 except ImportError:
     _schema_validation = _validate = None
 
@@ -562,7 +562,7 @@ def _validate_override_types(config: DictConfig, overrides: ConfigOverlay) -> No
         supplied[key] = value
     if not supplied:
         return
-    probe = OmegaConf.masked_copy(config, list(supplied))
+    probe = OmegaConf.masked_copy(config, list(supplied))  # ty: ignore[invalid-argument-type]
     probe._set_flag("allow_objects", True)
     # The probe is disposable. Keep original values for target execution;
     # OmegaConf checks supplied fields without factories or resolution.
@@ -773,7 +773,7 @@ def _merge_dict_override(node: DictConfig, key: str, configured_value: ConfigOve
         assert child is not None
         child._set_parent(node)
         source = OmegaConf.create({key: override}, flags={"allow_objects": True})
-        target._merge_with(source, _allow_readonly_target=True)
+        target._merge_with(source, _allow_readonly_target=True)  # ty: ignore[unknown-argument]
         merged = target[key]
     merged._set_parent(node)
     return merged
@@ -891,7 +891,7 @@ def _apply_override_interpolations(
                 if merge_base is None:
                     continue
                 dict_override = _get_dict_override(_get_override_child(overrides, key))
-                merged = _merge_dict_override(node, key, merge_base, override_nodes[key])
+                merged = _merge_dict_override(node, key, merge_base, override_nodes[key])  # ty: ignore[invalid-argument-type]
                 if isinstance(merged, DictConfig) and dict_override is not None:
                     _validate_override_types(merged, dict_override)
             finally:

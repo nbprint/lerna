@@ -10,7 +10,7 @@ _HAS_MISSING_LITERALS = inspect.signature(OmegaConf.is_missing).parameters["key"
 
 def _is_missing_value(value: Any) -> bool:
     if _HAS_MISSING_LITERALS:
-        return OmegaConf.is_missing(value)
+        return OmegaConf.is_missing(value)  # ty: ignore[missing-argument]
     return isinstance(value, str) and value == "???"
 
 
