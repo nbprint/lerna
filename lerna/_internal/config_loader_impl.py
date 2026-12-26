@@ -63,10 +63,15 @@ class ConfigLoaderImpl(ConfigLoader):
         self.repository = ConfigRepository(config_search_path=config_search_path)
         self._active_repository: IConfigRepository | None = None
 
-    def get_mode(self, config_name: str | None, overrides: list[str]) -> Any:
+    def get_mode(
+        self,
+        config_name: str | None,
+        overrides: list[str],
+        parsed_overrides: list[Override] | None = None,
+    ) -> Any:
         mode: Any = None
         mode_override_found = False
-        parsed_overrides = OverridesParser.create().parse_overrides(overrides)
+        assert parsed_overrides is not None, "parsed_overrides must be provided"
         for override in parsed_overrides:
             if override.package is not None or override.key_or_group not in {
                 "hydra",
@@ -203,6 +208,7 @@ class ConfigLoaderImpl(ConfigLoader):
         run_mode: RunMode,
         from_shell: bool = True,
         validate_sweep_overrides: bool = True,
+        parsed_overrides: list[Override] | None = None,
     ) -> DictConfig:
         return self._load_configuration(
             config_name=config_name,
@@ -211,6 +217,7 @@ class ConfigLoaderImpl(ConfigLoader):
             from_shell=from_shell,
             validate_sweep_overrides=validate_sweep_overrides,
             activate_config_repository=True,
+            parsed_overrides=parsed_overrides,
         )
 
     def load_configuration_with_provenance(
@@ -242,6 +249,7 @@ class ConfigLoaderImpl(ConfigLoader):
         validate_sweep_overrides: bool,
         activate_config_repository: bool,
         provenance_tracker: _CompositionTracker | None = None,
+        parsed_overrides: list[Override] | None = None,
     ) -> DictConfig:
         try:
             return self._load_configuration_impl(
@@ -252,6 +260,7 @@ class ConfigLoaderImpl(ConfigLoader):
                 validate_sweep_overrides=validate_sweep_overrides,
                 activate_config_repository=activate_config_repository,
                 provenance_tracker=provenance_tracker,
+                parsed_overrides=parsed_overrides,
             )
         except OmegaConfBaseException as e:
             raise ConfigCompositionException().with_traceback(sys.exc_info()[2]) from e
@@ -321,10 +330,14 @@ class ConfigLoaderImpl(ConfigLoader):
                 )
 
     def _parse_overrides_and_create_caching_repo(
-        self, config_name: str | None, overrides: list[str]
+        self,
+        config_name: str | None,
+        overrides: list[str],
+        parsed_overrides: list[Override] | None = None,
     ) -> tuple[list[Override], CachingConfigRepository]:
-        parser = OverridesParser.create()
-        parsed_overrides = parser.parse_overrides(overrides=overrides)
+        if parsed_overrides is None:
+            parser = OverridesParser.create()
+            parsed_overrides = parser.parse_overrides(overrides=overrides)
         caching_repo = CachingConfigRepository(self.repository)
         self._process_config_searchpath(config_name, parsed_overrides, caching_repo)
         return parsed_overrides, caching_repo
@@ -338,11 +351,12 @@ class ConfigLoaderImpl(ConfigLoader):
         validate_sweep_overrides: bool = True,
         activate_config_repository: bool = False,
         provenance_tracker: _CompositionTracker | None = None,
+        parsed_overrides: list[Override] | None = None,
     ) -> DictConfig:
         from lerna import __version__, version
 
         self.ensure_main_config_source_available()
-        parsed_overrides, caching_repo = self._parse_overrides_and_create_caching_repo(config_name, overrides)
+        parsed_overrides, caching_repo = self._parse_overrides_and_create_caching_repo(config_name, overrides, parsed_overrides)
 
         if validate_sweep_overrides:
             self.validate_sweep_overrides_legal(overrides=parsed_overrides, run_mode=run_mode, from_shell=from_shell)

@@ -9,7 +9,7 @@ import warnings
 from collections.abc import Sequence
 from os.path import dirname, join, normpath, realpath
 from types import TracebackType
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from omegaconf.errors import OmegaConfBaseException
 
@@ -22,6 +22,9 @@ from lerna.errors import (
     SearchPathException,
 )
 from lerna.types import RunMode, TaskFunction
+
+if TYPE_CHECKING:
+    from lerna.core.override_parser.types import Override
 
 log = logging.getLogger(__name__)
 
@@ -407,6 +410,7 @@ def _run_hydra(
     caller_stack_depth: int = 2,
 ) -> None:
     from lerna.core.global_hydra import GlobalHydra
+    from lerna.core.override_parser.overrides_parser import OverridesParser
 
     from .hydra import Hydra
 
@@ -465,7 +469,14 @@ def _run_hydra(
         overrides = args.overrides
 
         if args.run or args.multirun:
-            run_mode = run_and_report(lambda: hydra.get_mode(config_name=config_name, overrides=overrides))
+            parsed_overrides = run_and_report(lambda: OverridesParser.create().parse_overrides(overrides))
+            run_mode = run_and_report(
+                lambda: hydra.get_mode(
+                    config_name=config_name,
+                    overrides=overrides,
+                    parsed_overrides=parsed_overrides,
+                )
+            )
             _run_app(
                 run=args.run,
                 multirun=args.multirun,
@@ -474,6 +485,7 @@ def _run_hydra(
                 config_name=config_name,
                 task_function=task_function,
                 overrides=overrides,
+                parsed_overrides=parsed_overrides,
             )
         elif args.cfg:
             run_and_report(
@@ -504,6 +516,7 @@ def _run_app(
     config_name: str | None,
     task_function: TaskFunction,
     overrides: list[str],
+    parsed_overrides: list["Override"] | None = None,
 ) -> None:
     if mode is None:
         if run:
@@ -520,12 +533,18 @@ def _run_app(
             mode = RunMode.MULTIRUN
             overrides.extend(["hydra.mode=MULTIRUN"])
 
+    if parsed_overrides is not None and len(overrides) > len(parsed_overrides):
+        from lerna.core.override_parser.overrides_parser import OverridesParser
+
+        parsed_overrides.extend(OverridesParser.create().parse_overrides(overrides[len(parsed_overrides) :]))
+
     if mode == RunMode.RUN:
         run_and_report(
             lambda: hydra.run(
                 config_name=config_name,
                 task_function=task_function,
                 overrides=overrides,
+                parsed_overrides=parsed_overrides,
             )
         )
     else:
@@ -534,6 +553,7 @@ def _run_app(
                 config_name=config_name,
                 task_function=task_function,
                 overrides=overrides,
+                parsed_overrides=parsed_overrides,
             )
         )
 
