@@ -15,7 +15,7 @@ from typing import Any, NoReturn
 from unittest.mock import patch
 
 from omegaconf import DictConfig, OmegaConf
-from pytest import mark, param, raises, warns
+from pytest import fixture, mark, param, raises, warns
 
 from lerna import utils
 from lerna._internal.deprecation_warning import deprecation_warning
@@ -148,6 +148,12 @@ class TestRunAndReport:
           test when printing a nicely-formatted error message fails, so
           `run_and_report` falls back to re-raising the exception from `func`.
     """
+
+    @fixture(autouse=True)
+    def no_debugger(self) -> Any:
+        # Coverage installs a trace function, which run_and_report takes for a debugger.
+        with patch("lerna._internal.utils.is_under_debugger", return_value=False):
+            yield
 
     def test_hidden_frame_does_not_resolve_local_source(self, tmp_path: Path, monkeypatch: Any) -> None:
         (tmp_path / "Hydra frames hidden").write_text("unrelated local source\n")
