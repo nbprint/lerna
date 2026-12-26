@@ -387,11 +387,13 @@ class Hydra:
         print(help_text)
 
     def app_help(self, config_name: str | None, args_parser: ArgumentParser, args: Any) -> None:
+        # Help can show available choices without selecting mandatory defaults.
         cfg = self.compose_config(
             config_name=config_name,
             overrides=args.overrides,
             run_mode=RunMode.RUN,
             with_log_configuration=True,
+            skip_missing_defaults=True,
         )
         HydraConfig.instance().set_config(cfg)
         help_cfg = cfg.hydra.help
@@ -441,6 +443,7 @@ class Hydra:
         config_name: str | None,
         overrides: list[str],
         run_mode: RunMode = RunMode.RUN,
+        skip_missing_defaults: bool = False,
     ) -> None:
         assert log is not None
         log.debug("")
@@ -454,6 +457,7 @@ class Hydra:
             run_mode=run_mode,
             with_log_configuration=False,
             run_callback=False,
+            skip_missing_defaults=skip_missing_defaults,
         )
         HydraConfig.instance().set_config(cfg)
         cfg = self.get_sanitized_cfg(cfg, cfg_type="hydra")
@@ -517,11 +521,27 @@ class Hydra:
         config_name: str | None,
         overrides: list[str],
         run_mode: RunMode = RunMode.RUN,
+        skip_missing_defaults: bool = False,
     ) -> None:
         assert log is not None
-        self._print_search_path(config_name=config_name, overrides=overrides, run_mode=run_mode)
-        self._print_defaults_tree(config_name=config_name, overrides=overrides)
-        self._print_defaults_list(config_name=config_name, overrides=overrides)
+        self._print_search_path(
+            config_name=config_name,
+            overrides=overrides,
+            run_mode=run_mode,
+            skip_missing_defaults=skip_missing_defaults,
+        )
+        self._print_defaults_tree(
+            config_name=config_name,
+            overrides=overrides,
+            run_mode=run_mode,
+            skip_missing_defaults=skip_missing_defaults,
+        )
+        self._print_defaults_list(
+            config_name=config_name,
+            overrides=overrides,
+            run_mode=run_mode,
+            skip_missing_defaults=skip_missing_defaults,
+        )
 
         cfg = run_and_report(
             lambda: self.compose_config(
@@ -530,6 +550,7 @@ class Hydra:
                 run_mode=run_mode,
                 with_log_configuration=False,
                 run_callback=False,
+                skip_missing_defaults=skip_missing_defaults,
             )
         )
         HydraConfig.instance().set_config(cfg)
@@ -543,12 +564,13 @@ class Hydra:
         config_name: str | None,
         overrides: list[str],
         run_mode: RunMode = RunMode.RUN,
+        skip_missing_defaults: bool = False,
     ) -> None:
         assert log is not None
         defaults = self.config_loader.compute_defaults_list(
             config_name=config_name,
             overrides=overrides,
-            run_mode=run_mode,
+            run_mode=RunMode.MULTIRUN if skip_missing_defaults else run_mode,
         )
 
         box: list[list[str]] = [
@@ -590,10 +612,11 @@ class Hydra:
         config_name: str | None,
         overrides: list[str],
         run_mode: RunMode = RunMode.RUN,
+        skip_missing_defaults: bool = False,
     ) -> None:
         assert log is not None
         if log.isEnabledFor(logging.DEBUG):
-            self._print_all_info(config_name, overrides, run_mode)
+            self._print_all_info(config_name, overrides, run_mode, skip_missing_defaults)
 
     def compose_config(
         self,
@@ -606,6 +629,7 @@ class Hydra:
         run_callback: bool = True,
         activate_config_repository: bool = False,
         parsed_overrides: list["Override"] | None = None,
+        skip_missing_defaults: bool = False,
     ) -> DictConfig:
         """
         :param config_name:
@@ -617,6 +641,7 @@ class Hydra:
         :param run_callback: True if the on_compose_config callback should be called, generally should always
                              be True except for internal use cases
         :param parsed_overrides: Parsed CLI overrides to reuse during composition
+        :param skip_missing_defaults: True to omit unresolved mandatory Defaults List choices
         :return:
         """
 
@@ -628,6 +653,16 @@ class Hydra:
                 from_shell=from_shell,
                 validate_sweep_overrides=validate_sweep_overrides,
                 parsed_overrides=parsed_overrides,
+            )
+        # Preserve the existing call signature for custom config loaders.
+        elif skip_missing_defaults and type(self.config_loader) is ConfigLoaderImpl:
+            cfg = self.config_loader.load_configuration(
+                config_name=config_name,
+                overrides=overrides,
+                run_mode=run_mode,
+                from_shell=from_shell,
+                validate_sweep_overrides=validate_sweep_overrides,
+                skip_missing_defaults=True,
             )
         else:
             cfg = self.config_loader.load_configuration(
@@ -641,7 +676,7 @@ class Hydra:
             configure_log(cfg.hydra.hydra_logging, cfg.hydra.verbose)
             global log
             log = logging.getLogger(__name__)
-            self._print_debug_info(config_name, overrides, run_mode)
+            self._print_debug_info(config_name, overrides, run_mode, skip_missing_defaults)
         if run_callback:
             # Install the composed config so compose callbacks can resolve
             # ${hydra:...} interpolations in their own arguments, then restore
@@ -677,12 +712,13 @@ class Hydra:
         config_name: str | None,
         overrides: list[str],
         run_mode: RunMode = RunMode.RUN,
+        skip_missing_defaults: bool = False,
     ) -> None:
         from .. import __version__
 
         self._log_header(f"Hydra {__version__}", filler="=")
         self._print_plugins()
-        self._print_config_info(config_name, overrides, run_mode)
+        self._print_config_info(config_name, overrides, run_mode, skip_missing_defaults)
 
     def _print_defaults_tree_impl(
         self,
@@ -722,12 +758,13 @@ class Hydra:
         config_name: str | None,
         overrides: list[str],
         run_mode: RunMode = RunMode.RUN,
+        skip_missing_defaults: bool = False,
     ) -> None:
         assert log is not None
         defaults = self.config_loader.compute_defaults_list(
             config_name=config_name,
             overrides=overrides,
-            run_mode=run_mode,
+            run_mode=RunMode.MULTIRUN if skip_missing_defaults else run_mode,
         )
         log.info("")
         self._log_header("Defaults Tree", filler="*")
