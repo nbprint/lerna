@@ -15,7 +15,7 @@ from omegaconf.errors import OmegaConfBaseException
 
 from lerna._internal.config_search_path_impl import ConfigSearchPathImpl
 from lerna.core.config_search_path import ConfigSearchPath, SearchPathQuery
-from lerna.core.utils import get_valid_filename, validate_config_path
+from lerna.core.utils import JobStatus, _create_synthetic_frame, _exception_group_members, get_valid_filename, validate_config_path
 from lerna.errors import (
     CompactHydraException,
     InstantiationException,
@@ -213,6 +213,163 @@ def _is_env_set(name: str) -> bool:
     return name in os.environ and os.environ[name] == "1"
 
 
+def _build_traceback(frames: list[TracebackType]) -> TracebackType | None:
+    result: TracebackType | None = None
+    for frame in reversed(frames):
+        result = TracebackType(result, frame.tb_frame, frame.tb_lasti, frame.tb_lineno)
+    return result
+
+
+def _traceback_module(tb: TracebackType, hydra_root: str | None = None) -> str:
+    frame = tb.tb_frame
+    module = frame.f_globals.get("__name__")
+    if isinstance(module, str):
+        return module
+    if "_SyntheticTraceback" not in frame.f_globals:
+        return ""
+
+    # JobReturn restores remote frames with only their original code location.
+    filename = frame.f_code.co_filename.replace("\\", "/")
+    if hydra_root is not None and filename.startswith(hydra_root + "/") and filename.endswith(".py"):
+        relative = filename[len(hydra_root) + 1 : -3]
+        return "lerna." + relative.replace("/", ".")
+    if filename.endswith("/lerna/core/utils.py") and frame.f_code.co_name in {
+        "run_job",
+        "_run_job",
+    }:
+        return "lerna.core.utils"
+    if "/importlib/" in filename:
+        return "importlib." + filename.rsplit("/importlib/", 1)[1].removesuffix(".py").replace("/", ".")
+    if filename.startswith("<frozen importlib."):
+        return filename.removeprefix("<frozen ").removesuffix(">")
+    return ""
+
+
+def _hidden_hydra_frame() -> TracebackType:
+    # A path below the null device cannot resolve to unrelated local source.
+    return TracebackType(
+        None,
+        _create_synthetic_frame(os.path.join(os.devnull, "Hydra frames hidden"), "omitted", 1),
+        -1,
+        1,
+    )
+
+
+def _job_traceback(
+    tb: TracebackType | None,
+) -> tuple[TracebackType, str] | None:
+    # The traceback before run_job belongs to Hydra's startup machinery.
+    # The next frame is the application's entry point when a job was called.
+    while tb is not None:
+        if _traceback_module(tb) == "lerna.core.utils" and tb.tb_frame.f_code.co_name in {
+            "run_job",
+            "_run_job",
+        }:
+            filename = tb.tb_frame.f_code.co_filename.replace("\\", "/")
+            if not filename.endswith("/lerna/core/utils.py"):
+                tb = tb.tb_next
+                continue
+            hydra_root = filename[: -len("/core/utils.py")]
+            next_tb = tb.tb_next
+            if next_tb is not None and not _traceback_module(next_tb, hydra_root).startswith("lerna."):
+                job_return = tb.tb_frame.f_locals.get("ret")
+                restored = "_SyntheticTraceback" in tb.tb_frame.f_globals and "__name__" not in tb.tb_frame.f_globals
+                if getattr(job_return, "status", None) is JobStatus.FAILED or restored:
+                    return next_tb, hydra_root
+        tb = tb.tb_next
+    return None
+
+
+def _filter_hydra_frames(tb: TracebackType | None, hydra_root: str) -> TracebackType | None:
+    frames = []
+    hidden = False
+    while tb is not None:
+        if _traceback_module(tb, hydra_root).startswith("lerna."):
+            hidden = True
+        else:
+            if hidden:
+                frames.append(_hidden_hydra_frame())
+            hidden = False
+            frames.append(tb)
+        tb = tb.tb_next
+    if hidden:
+        frames.append(_hidden_hydra_frame())
+    return _build_traceback(frames)
+
+
+def _hydra_cause_wrapper(error: BaseException, hydra_root: str) -> bool:
+    error_type = type(error)
+    instantiation_wrapper = error_type.__module__ == InstantiationException.__module__ and error_type.__name__ == InstantiationException.__name__
+    import_wrapper = error_type.__module__ == ImportError.__module__ and error_type.__name__ == ImportError.__name__
+    if not instantiation_wrapper and not import_wrapper:
+        return False
+    tb = error.__traceback__
+    if tb is None:
+        return False
+    # The last frame is the raise site; user errors may traverse Hydra frames.
+    while tb.tb_next is not None:
+        tb = tb.tb_next
+    module = _traceback_module(tb, hydra_root)
+    return (instantiation_wrapper and module.startswith("lerna._internal.instantiate.")) or (
+        import_wrapper and module == "lerna._internal.utils" and tb.tb_frame.f_code.co_name == "_locate"
+    )
+
+
+def _report_job_traceback(ex: BaseException, job_tb: TracebackType, hydra_root: str) -> None:
+    filtered_tb = _filter_hydra_frames(job_tb, hydra_root)
+    saved_tracebacks = []
+    saved_args = []
+    saved_import_messages = []
+    try:
+        pending: list[BaseException] = [ex]
+        seen = set()
+        while pending:
+            current = pending.pop()
+            if id(current) in seen:
+                continue
+            seen.add(id(current))
+            saved_tracebacks.append((current, current.__traceback__))
+            trim_hydra_wrapper = _hydra_cause_wrapper(current, hydra_root)
+            BaseException.with_traceback(
+                current,
+                filtered_tb if current is ex else _filter_hydra_frames(current.__traceback__, hydra_root),
+            )
+            if trim_hydra_wrapper and current.__cause__ is not None:
+                message = str(current)
+                repeated_cause = f"\n{current.__cause__!r}"
+                if repeated_cause in message:
+                    trimmed = message.replace(repeated_cause, "", 1)
+                    original_args = current.args
+                    current.args = (trimmed,)
+                    saved_args.append((current, original_args))
+                    if isinstance(current, ImportError):
+                        # ImportError.__str__ uses msg rather than args.
+                        saved_import_messages.append((current, current.msg))
+                        current.msg = trimmed
+            pending.extend(reversed(_exception_group_members(current)))
+            chained = current.__cause__
+            if chained is None and not current.__suppress_context__:
+                chained = current.__context__
+            if chained is not None:
+                pending.append(chained)
+
+        exception_hook = sys.excepthook
+        if exception_hook is sys.__excepthook__ or not callable(exception_hook):
+            traceback.print_exception(type(ex), ex, filtered_tb)
+        else:
+            try:
+                exception_hook(type(ex), ex, filtered_tb)
+            except Exception:  # noqa: BLE001
+                traceback.print_exception(type(ex), ex, filtered_tb)
+    finally:
+        for error, original_args in saved_args:
+            error.args = original_args
+        for error, original_msg in saved_import_messages:
+            error.msg = original_msg
+        for error, original_tb in saved_tracebacks:
+            BaseException.with_traceback(error, original_tb)
+
+
 def run_and_report(func: Any) -> Any:
     try:
         return func()
@@ -221,63 +378,16 @@ def run_and_report(func: Any) -> Any:
             raise
         else:
             try:
-                if isinstance(ex, CompactHydraException):
+                job_traceback = _job_traceback(ex.__traceback__)
+                if job_traceback is not None:
+                    _report_job_traceback(ex, *job_traceback)
+                elif isinstance(ex, CompactHydraException):
                     sys.stderr.write(str(ex) + os.linesep)
                     if isinstance(ex.__cause__, OmegaConfBaseException):
                         sys.stderr.write(str(ex.__cause__) + os.linesep)
                 else:
-                    # Custom printing that strips the Hydra related stack frames from the top
-                    # And any omegaconf frames from the bottom.
-                    # It is possible to add additional libraries to sanitize from the bottom later,
-                    # maybe even make it configurable.
-
-                    tb = ex.__traceback__
-                    search_max = 10
-                    # strip Hydra frames from start of stack
-                    # will strip until it hits run_job()
-                    while search_max > 0:
-                        if tb is None:
-                            break
-                        frame = tb.tb_frame
-                        tb = tb.tb_next
-                        search_max = search_max - 1
-                        if inspect.getframeinfo(frame).function in {"run_job", "_run_job"}:
-                            break
-
-                    if search_max == 0 or tb is None:
-                        # could not detect run_job, probably a runtime exception before we got there.
-                        # do not sanitize the stack trace.
-                        traceback.print_exc()
-                        sys.exit(1)
-
-                    # strip OmegaConf frames from bottom of stack
-                    filtered_traceback: list[TracebackType] = []
-                    current_tb: TracebackType | None = tb
-                    while current_tb is not None:
-                        frame = current_tb.tb_frame
-                        mdl = inspect.getmodule(frame)
-                        name = mdl.__name__ if mdl is not None else ""
-                        if name.startswith("omegaconf."):
-                            break
-                        filtered_traceback.append(current_tb)
-                        current_tb = current_tb.tb_next
-
-                    final_tb: TracebackType | None = None
-                    for traceback_frame in reversed(filtered_traceback):
-                        final_tb = TracebackType(
-                            final_tb,
-                            traceback_frame.tb_frame,
-                            traceback_frame.tb_lasti,
-                            traceback_frame.tb_lineno,
-                        )
-                    exception_hook = sys.excepthook
-                    if final_tb is None or exception_hook is sys.__excepthook__ or not callable(exception_hook):
-                        traceback.print_exception(None, value=ex, tb=final_tb)
-                    else:
-                        try:
-                            exception_hook(type(ex), ex, final_tb)
-                        except Exception:  # noqa: BLE001
-                            traceback.print_exception(None, value=ex, tb=final_tb)
+                    traceback.print_exc()
+                    sys.exit(1)
                 sys.stderr.write("\nSet the environment variable HYDRA_FULL_ERROR=1 for a complete stack trace.\n")
             except Exception as ex2:  # noqa: BLE001
                 sys.stderr.write("An error occurred during Hydra's exception formatting:" + os.linesep + repr(ex2) + os.linesep)

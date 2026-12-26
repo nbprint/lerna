@@ -22,6 +22,7 @@ from lerna._internal.config_repository import (
     IConfigRepository,
 )
 from lerna._internal.defaults_list import DefaultsList, create_defaults_list
+from lerna._internal.omegaconf_compat import _matches_deletion
 from lerna.conf import ConfigSourceInfo
 from lerna.core.config_loader import ConfigLoader
 from lerna.core.config_search_path import ConfigSearchPath
@@ -525,7 +526,7 @@ class ConfigLoaderImpl(ConfigLoader):
                     if parent_missing or config_val is config_val_not_found:
                         raise ConfigCompositionException(f"Could not delete from config. '{override.key_or_group}' does not exist.")
                     config_val_for_match = "???" if config_val is config_val_missing else config_val
-                    if override.value_type is not None and value != config_val_for_match:
+                    if override.value_type is not None and not _matches_deletion(config_val_for_match, value):
                         raise ConfigCompositionException(
                             f"Could not delete from config. The value of '{override.key_or_group}' is {config_val_for_match} and not {value}."
                         )

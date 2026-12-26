@@ -8,6 +8,7 @@ from typing import Optional, Union
 from omegaconf import AnyNode, DictConfig, OmegaConf
 from omegaconf.errors import InterpolationResolutionError
 
+from lerna._internal.omegaconf_compat import _HAS_MISSING_LITERALS, _is_missing_value
 from lerna.errors import ConfigCompositionException
 
 
@@ -231,13 +232,15 @@ class InputDefault:
     def resolve_interpolation(self, known_choices: DictConfig) -> None:
         raise NotImplementedError()
 
-    def _resolve_interpolation_impl(self, known_choices: DictConfig, val: str | None) -> str:
+    def _resolve_interpolation_impl(self, known_choices: DictConfig, val: str | None) -> tuple[str, str]:
+        """Resolve the path and retain its final choice's literal identity."""
+        assert val is not None
+        was_missing = _is_missing_value(val if "/" not in val else val.rsplit("/", 1)[-1])
         node = OmegaConf.create({"_dummy_": val})
         node._set_parent(known_choices)
         try:
             ret = node["_dummy_"]
             assert isinstance(ret, str)
-            return ret
         except InterpolationResolutionError:
             options = [x for x in known_choices if x != "defaults" and isinstance(x, str)]
             if len(options) > 0:
@@ -246,6 +249,12 @@ class InputDefault:
             else:
                 msg = f"Error resolving interpolation '{val}'"
             raise ConfigCompositionException(msg)
+
+        name = ret.rsplit("/", 1)[-1]
+        if _HAS_MISSING_LITERALS and not was_missing and _is_missing_value(name):
+            # Missing choices cannot resolve, so a new missing suffix is literal.
+            name = OmegaConf.create({"name": "\\" + name}).name
+        return ret, name
 
     def get_override_key(self) -> str:
         default_pkg = self.get_default_package()
@@ -320,6 +329,8 @@ class ConfigDefault(InputDefault):
     path: str | None = None
     optional: bool = False
     deleted: bool | None = None
+    # Preserve OmegaConf value identity before constructing a qualified path.
+    _name: str | None = field(default=None, compare=False, repr=False)
 
     def __post_init__(self) -> None:
         if self.is_self() and self.package is not None:
@@ -365,12 +376,13 @@ class ConfigDefault(InputDefault):
         return _normalize_path(result)
 
     def get_name(self) -> str | None:
-        assert self.path is not None
-        idx = self.path.rfind("/")
+        path = self.path if self._name is None else self._name
+        assert path is not None
+        idx = path.rfind("/")
         if idx == -1:
-            return self.path
+            return path
         else:
-            return self.path[idx + 1 :]
+            return path[idx + 1 :]
 
     def get_config_path(self) -> str:
         assert self.parent_base_dir is not None
@@ -428,11 +440,11 @@ class ConfigDefault(InputDefault):
         assert self.path is not None
         absolute = self.path.startswith("/")
         path = self.path[1:] if absolute else self.path
-        resolved = self._resolve_interpolation_impl(known_choices, path)
+        resolved, self._name = self._resolve_interpolation_impl(known_choices, path)
         self.path = f"/{resolved.lstrip('/')}" if absolute else resolved
 
     def is_missing(self) -> bool:
-        return self.get_name() == "???"
+        return _is_missing_value(self.get_name())
 
     def is_override(self) -> bool:
         return False
@@ -560,11 +572,16 @@ See http://hydra.cc/docs/1.1/upgrades/1.0_to_1.1/defaults_list_interpolation for
                 )
                 raise ConfigCompositionException(msg)
 
-            self.value = self._resolve_interpolation_impl(known_choices, name)
+            resolved, suffix = self._resolve_interpolation_impl(known_choices, name)
+            self.value = suffix if "/" not in resolved else resolved
 
     def is_missing(self) -> bool:
         if self.is_name():
-            return self.get_name() == "???"
+            name = self.get_name()
+            if _HAS_MISSING_LITERALS and name is not None and "/" in name:
+                # Lerna keeps qualified group choices together until composition.
+                name = name.rsplit("/", 1)[-1]
+            return _is_missing_value(name)
         else:
             return False
 

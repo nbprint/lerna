@@ -155,9 +155,8 @@ def test_yaml_safe_loading_rejects_python_payloads(target: str, tmp_path: Path) 
         with raises(yaml.constructor.ConstructorError):
             list(result)
     else:
-        with raises(InstantiationException) as exc_info:
+        with raises(yaml.constructor.ConstructorError):
             instantiate(cfg, _execution_whitelist_=target)
-        assert isinstance(exc_info.value.__cause__, yaml.constructor.ConstructorError)
     assert not marker.exists()
 
 
@@ -181,7 +180,7 @@ def test_yaml_safe_dumping_remains_available(target: str, policy: str | None) ->
 @mark.parametrize("target", ["yaml.safe_dump", "yaml.safe_dump_all"])
 def test_yaml_safe_dumping_rejects_python_objects(target: str) -> None:
     data = object()
-    with raises(InstantiationException) as exc_info:
+    with raises(yaml.representer.RepresenterError):
         instantiate(
             {
                 "_target_": target,
@@ -190,4 +189,3 @@ def test_yaml_safe_dumping_rejects_python_objects(target: str) -> None:
             [data] if target.endswith("_all") else data,
             _execution_whitelist_=target,
         )
-    assert isinstance(exc_info.value.__cause__, yaml.representer.RepresenterError)

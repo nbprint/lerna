@@ -10,19 +10,24 @@ import os
 import pickle
 import re
 import sys
+import traceback
+import types
 import warnings
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import partial
 from textwrap import dedent
 from typing import Any, cast
 from unittest.mock import NonCallableMock
 
-from omegaconf import MISSING, AnyNode, DictConfig, ListConfig, MissingMandatoryValue, OmegaConf
+from omegaconf import MISSING, AnyNode, DictConfig, ListConfig, MissingMandatoryValue, OmegaConf, read_write
+from omegaconf._utils import is_supported_union_annotation
+from omegaconf.errors import ReadonlyConfigError, UnsupportedValueType, ValidationError
 from pytest import MonkeyPatch, fixture, mark, param, raises, skip, warns
 
 import lerna
 from lerna._internal import execution_policy
+from lerna._internal.execution_policy import UNSAFE_DISABLE_EXECUTION_CHECKS
 from lerna._internal.instantiate import _instantiate2
 from lerna._internal.instantiate._instantiate2 import _resolve_target
 from lerna.errors import InstantiationException
@@ -39,6 +44,7 @@ from lerna.tests.instantiate import (
     CenterCropConf,
     Compose,
     ComposeConf,
+    ExceptionTakingNoArgument,
     IllegalType,
     KeywordsInParamsClass,
     Mapping,
@@ -494,6 +500,27 @@ def test_none_cases(
     assert str(cfg) == original_config_str
 
 
+@mark.parametrize("isolate", [False, True])
+@mark.parametrize("overrides,expected", [({}, {}), ({"count": 2}, {"count": 2})])
+def test_missing_structured_root_overrides(
+    instantiate_func: Any,
+    isolate: bool,
+    overrides: dict[str, int],
+    expected: dict[str, int],
+) -> None:
+    @dataclass
+    class Config:
+        _target_: str = "builtins.dict"
+        count: int = 1
+
+    config = DictConfig(MISSING, ref_type=Config)
+
+    result = instantiate_func(config, isolate=isolate, **overrides)
+
+    assert result == expected
+    assert config._is_missing()
+
+
 @mark.parametrize("convert_to_list", [True, False])
 @mark.parametrize(
     "input_conf, passthrough, expected",
@@ -668,12 +695,119 @@ def test_class_instantiate_list_item(instantiate_func: Any, config: Any) -> Any:
     assert OmegaConf.is_config(obj.c)
 
 
+class ConfigMutationProbe:
+    def __init__(self, payload: DictConfig, fail: bool = False) -> None:
+        self.payload = payload
+        self.readonly = OmegaConf.is_readonly(payload)
+        try:
+            payload.value = 20
+        except ReadonlyConfigError:
+            self.mutation_blocked = True
+        else:
+            self.mutation_blocked = False
+        if fail:
+            raise RuntimeError("expected failure")
+
+
+class NestedConfigMutationProbe:
+    def __init__(self, payload: DictConfig) -> None:
+        self.payload = payload
+        with read_write(payload):
+            payload.child.value = 20
+
+
+@mark.parametrize("readonly", [None, True])
+@mark.parametrize("partial_factory", [False, True])
+def test_instantiate_preserves_source_mutability(instantiate_func: Any, readonly: bool | None, partial_factory: bool) -> None:
+    cfg = OmegaConf.create(
+        {
+            "_target_": "lerna.tests.instantiate.test_instantiate.ConfigMutationProbe",
+            "_partial_": partial_factory,
+            "_recursive_": False,
+            "payload": {"value": 10},
+        }
+    )
+    OmegaConf.set_readonly(cfg, readonly)
+    result = instantiate_func(cfg)
+    if partial_factory:
+        result = result()
+
+    assert result.payload is cfg.payload
+    assert result.readonly is readonly
+    assert result.mutation_blocked is bool(readonly)
+    assert cfg.payload.value == (10 if readonly else 20)
+    assert cfg._get_node_flag("readonly") is readonly
+    assert cfg.payload._get_node_flag("readonly") is None
+
+
+def test_top_level_sequence_preserves_source_mutability(instantiate_func: Any) -> None:
+    cfg = OmegaConf.create(
+        [
+            {
+                "_target_": "lerna.tests.instantiate.test_instantiate.ConfigMutationProbe",
+                "_recursive_": False,
+                "payload": {"value": 10},
+            }
+        ]
+    )
+    OmegaConf.set_readonly(cfg[0].payload, False)
+
+    result = instantiate_func(cfg)
+
+    assert result[0].payload is cfg[0].payload
+    assert not result[0].mutation_blocked
+    assert cfg[0].payload.value == 20
+    assert cfg._get_node_flag("readonly") is None
+    assert cfg[0].payload._get_node_flag("readonly") is False
+
+
+@mark.parametrize("partial_factory", [False, True])
+def test_constructor_failure_preserves_source_mutations(instantiate_func: Any, partial_factory: bool) -> None:
+    cfg = OmegaConf.create(
+        {
+            "_target_": "lerna.tests.instantiate.test_instantiate.ConfigMutationProbe",
+            "_partial_": partial_factory,
+            "_recursive_": False,
+            "payload": {"value": 10},
+            "fail": True,
+        }
+    )
+    with raises(RuntimeError, match="expected failure"):
+        if partial_factory:
+            instantiate_func(cfg)()
+        else:
+            instantiate_func(cfg)
+
+    assert cfg.payload.value == 20
+    assert cfg._get_node_flag("readonly") is None
+    assert cfg.payload._get_node_flag("readonly") is None
+
+
+def test_no_override_config_read_write_unlocks_nested_nodes(
+    instantiate_func: Any,
+) -> None:
+    cfg = OmegaConf.create(
+        {
+            "_target_": "lerna.tests.instantiate.test_instantiate.NestedConfigMutationProbe",
+            "_recursive_": False,
+            "payload": {"child": {"value": 10}},
+        }
+    )
+
+    result = instantiate_func(cfg)
+
+    assert result.payload is cfg.payload
+    assert cfg.payload.child.value == 20
+    assert not OmegaConf.is_readonly(cfg.payload)
+    assert not OmegaConf.is_readonly(cfg.payload.child)
+
+
+requires_structured_union = mark.skipif(not is_supported_union_annotation(TreeConf | int), reason="OmegaConf lacks structured union support")
+
+
 @mark.parametrize("src", [{"_target_": "lerna.tests.instantiate.Adam"}])
 def test_instantiate_adam(instantiate_func: Any, config: Any) -> None:
-    with raises(
-        InstantiationException,
-        match=r"Error in call to target 'lerna.tests.instantiate\.Adam':\nTypeError\(.*\)",
-    ):
+    with raises(TypeError, match="missing 1 required positional argument: 'params'"):
         # can't instantiate without passing params
         instantiate_func(config)
 
@@ -712,10 +846,7 @@ def test_regression_1483(instantiate_func: Any, is_partial: bool) -> None:
     [(True, Parameters([1, 2, 3])), (False, partial(Parameters))],
 )
 def test_instantiate_adam_conf(instantiate_func: Any, is_partial: bool, expected_params: Any) -> None:
-    with raises(
-        InstantiationException,
-        match=r"Error in call to target 'lerna.tests.instantiate\.Adam':\nTypeError\(.*\)",
-    ):
+    with raises(TypeError, match="missing 1 required positional argument: 'params'"):
         # can't instantiate without passing params
         instantiate_func(AdamConf())
 
@@ -746,16 +877,133 @@ def test_instantiate_adam_conf_with_convert(instantiate_func: Any) -> None:
     assert res.amsgrad == expected.amsgrad
 
 
+@fixture
+def union_config() -> DictConfig:
+    @dataclass
+    class Config:
+        _target_: str = "lerna.tests.instantiate.ArgsClass"
+        base: int = 10
+        node: TreeConf | int = field(default_factory=lambda: TreeConf(value="${base}"))
+        alias: TreeConf | int = "${node}"  # type: ignore[assignment]
+
+    return OmegaConf.structured(Config)
+
+
+@requires_structured_union
+def test_union_member_keeps_parent_context(instantiate_func: Any, union_config: DictConfig) -> None:
+    result = instantiate_func(union_config.node, left={"value": 2})
+    assert result == Tree(value=10, left=Tree(value=2))
+    assert union_config.node.left is None
+
+
+@requires_structured_union
+@mark.parametrize("key", ["node", "alias"])
+def test_mapping_override_merges_union_target(instantiate_func: Any, union_config: DictConfig, key: str) -> None:
+    result = instantiate_func(union_config, **{key: {"value": 20}})
+    assert result.kwargs[key] == Tree(value=20)
+    assert union_config.node.value == 10
+    assert OmegaConf.is_interpolation(union_config, "alias")
+
+
+def test_dict_override_merges_structured_config_fields(
+    instantiate_func: Any,
+) -> None:
+    @dataclass
+    class Child:
+        count: int = 10
+        label: str = "configured"
+
+    @dataclass
+    class Value:
+        count: int = 10
+        derived: int = "${.count}"  # type: ignore[assignment]
+        label: str = "configured"
+        child: Child = field(default_factory=Child)
+        tags: dict[str, str] = field(default_factory=lambda: {"env": "prod", "team": "ml"})
+
+    @dataclass
+    class Config:
+        _target_: str = "lerna.tests.instantiate.ArgsClass"
+        value: Value = field(default_factory=Value)
+
+    cfg = OmegaConf.structured(Config)
+    OmegaConf.set_readonly(cfg, True)
+    result = instantiate_func(
+        cfg,
+        value={
+            "count": 20,
+            "child": {"count": 30},
+            "tags": {"env": "dev"},
+        },
+    )
+
+    value = result.kwargs["value"]
+    assert OmegaConf.get_type(value) is Value
+    assert value == {
+        "count": 20,
+        "derived": 20,
+        "label": "configured",
+        "child": {"count": 30, "label": "configured"},
+        "tags": {"env": "dev", "team": "ml"},
+    }
+    assert OmegaConf.get_type(value.child) is Child
+    assert cfg.value == {
+        "count": 10,
+        "derived": 10,
+        "label": "configured",
+        "child": {"count": 10, "label": "configured"},
+        "tags": {"env": "prod", "team": "ml"},
+    }
+    assert OmegaConf.is_readonly(cfg)
+    assert OmegaConf.is_interpolation(cfg.value, "derived")
+
+    with raises(ValidationError):
+        instantiate_func(Config, value={"count": "not an integer"})
+
+
+def test_dict_override_materializes_structured_config_with_allow_objects(
+    instantiate_func: Any,
+) -> None:
+    class RuntimeObject: ...
+
+    runtime = RuntimeObject()
+
+    @dataclass
+    class Value:
+        payload: Any = runtime
+
+    @dataclass
+    class Config:
+        _target_: str = "lerna.tests.instantiate.ArgsClass"
+        value: Value | None = None
+
+    with raises(UnsupportedValueType):
+        instantiate_func(Config, value={})
+    result = instantiate_func(config_with_objects(Config), value={})
+
+    value = result.kwargs["value"]
+    assert OmegaConf.get_type(value) is Value
+    assert isinstance(value.payload, RuntimeObject)
+
+
+def test_runtime_override_is_not_coerced_by_structured_config(
+    instantiate_func: Any,
+) -> None:
+    if _instantiate2._validate is None:
+        result = instantiate_func(AdamConf(), params=Parameters([]), lr="runtime value")
+        assert result.lr == "runtime value"
+        return
+    with raises(ValidationError):
+        instantiate_func(
+            AdamConf(),
+            params=Parameters([]),
+            lr="runtime value",
+        )
+
+
 def test_instantiate_with_missing_module(instantiate_func: Any) -> None:
     _target_ = "lerna.tests.instantiate.ClassWithMissingModule"
-    with raises(
-        InstantiationException,
-        match=dedent(
-            rf"""
-            Error in call to target '{re.escape(_target_)}':
-            ModuleNotFoundError\("No module named 'some_missing_module'",?\)"""
-        ).strip(),
-    ):
+    with raises(ModuleNotFoundError, match="No module named 'some_missing_module'"):
         # can't instantiate when importing a missing module
         instantiate_func({"_target_": _target_})
 
@@ -764,16 +1012,7 @@ def test_instantiate_target_raising_exception_taking_no_arguments(
     instantiate_func: Any,
 ) -> None:
     _target_ = "lerna.tests.instantiate.raise_exception_taking_no_argument"
-    with raises(
-        InstantiationException,
-        match=(
-            dedent(
-                rf"""
-                Error in call to target '{re.escape(_target_)}':
-                ExceptionTakingNoArgument\('Err message',?\)"""
-            ).strip()
-        ),
-    ):
+    with raises(ExceptionTakingNoArgument, match="Err message"):
         instantiate_func({}, _target_=_target_)
 
 
@@ -781,19 +1020,89 @@ def test_instantiate_target_raising_exception_taking_no_arguments_nested(
     instantiate_func: Any,
 ) -> None:
     _target_ = "lerna.tests.instantiate.raise_exception_taking_no_argument"
-    with raises(
-        InstantiationException,
-        match=(
-            dedent(
-                rf"""
-                Error in call to target '{re.escape(_target_)}':
-                ExceptionTakingNoArgument\('Err message',?\)
-                full_key: foo
-                """
-            ).strip()
-        ),
-    ):
-        instantiate_func({"foo": {"_target_": _target_}})
+    with raises(ExceptionTakingNoArgument, match="Err message") as exc_info:
+        instantiate_func({"_target_": "builtins.dict", "foo": {"_target_": _target_}})
+    notes = ["full_key: foo"] if sys.version_info >= (3, 11) else []
+    assert getattr(exc_info.value, "__notes__", []) == notes
+    if notes:
+        assert "full_key: foo" in "".join(traceback.TracebackException.from_exception(exc_info.value).format())
+    assert exc_info.value.__cause__ is None
+
+
+def test_deferred_target_error_has_config_path_note(instantiate_func: Any) -> None:
+    deferred = instantiate_func(
+        {
+            "foo": {
+                "_target_": "lerna.tests.instantiate.raise_exception_taking_no_argument",
+                "_partial_": True,
+            }
+        }
+    )
+    with raises(ExceptionTakingNoArgument, match="Err message") as exc_info:
+        deferred.foo()
+    notes = ["full_key: foo"] if sys.version_info >= (3, 11) else []
+    assert getattr(exc_info.value, "__notes__", []) == notes
+    assert exc_info.value.__cause__ is None
+
+
+def test_partial_construction_error_keeps_original_type(instantiate_func: Any, monkeypatch: MonkeyPatch) -> None:
+    def fail_deferred(*args: Any, **kwargs: Any) -> Any:
+        raise ValueError("deferred construction failed")
+
+    monkeypatch.setattr(_instantiate2, "_DeferredTarget", fail_deferred)
+    with raises(ValueError, match="deferred construction failed") as exc_info:
+        instantiate_func(
+            {
+                "foo": {
+                    "_target_": "lerna.tests.instantiate.module_function",
+                    "_partial_": True,
+                }
+            }
+        )
+    notes = ["full_key: foo"] if sys.version_info >= (3, 11) else []
+    assert getattr(exc_info.value, "__notes__", []) == notes
+    assert exc_info.value.__cause__ is None
+
+
+def test_invalid_positional_args_keep_config_path_without_chain(
+    instantiate_func: Any,
+) -> None:
+    with raises(InstantiationException, match="full_key: foo") as exc_info:
+        instantiate_func({"foo": {"_target_": "lerna.tests.instantiate.module_function", "_args_": 42}})
+    assert exc_info.value.__cause__ is None
+
+
+def test_invalid_exception_notes_do_not_replace_target_error() -> None:
+    error = ValueError("original failure")
+    error.__notes__ = "invalid notes"
+
+    def fail() -> None:
+        raise error
+
+    with raises(ValueError, match="original failure") as exc_info:
+        _instantiate2._call_target(fail, False, (), {}, "nested", UNSAFE_DISABLE_EXECUTION_CHECKS)
+    assert exc_info.value is error
+
+
+@mark.skipif(sys.version_info < (3, 11), reason="Exception notes require Python 3.11")
+def test_interrupting_exception_notes_do_not_replace_target_error() -> None:
+    class InterruptingNotesError(Exception):
+        def __getattribute__(self, name: str) -> Any:
+            if name == "__notes__":
+                raise KeyboardInterrupt("notes unavailable")
+            return super().__getattribute__(name)
+
+    error = InterruptingNotesError("original failure")
+
+    def fail() -> None:
+        raise error
+
+    caught = None
+    try:
+        _instantiate2._call_target(fail, False, (), {}, "nested", UNSAFE_DISABLE_EXECUTION_CHECKS)
+    except BaseException as exc:  # noqa: BLE001
+        caught = exc
+    assert caught is error
 
 
 def test_toplevel_list_partial_not_allowed(instantiate_func: Any) -> None:
@@ -1531,6 +1840,16 @@ def test_cannot_locate_target(instantiate_func: Any) -> None:
     )
 
 
+def test_lookup_does_not_wrap_unexpected_error(monkeypatch: MonkeyPatch) -> None:
+    def fail_lookup(path: str) -> Any:
+        raise RuntimeError("import-time failure")
+
+    monkeypatch.setattr(_instantiate2, "_locate", fail_lookup)
+    with raises(RuntimeError, match="import-time failure") as exc_info:
+        _resolve_target("some.module", "nested", UNSAFE_DISABLE_EXECUTION_CHECKS)
+    assert exc_info.value.__cause__ is None
+
+
 @mark.parametrize("target", ["os.remove", "shutil.rmtree", "_sitebuiltins.Quitter"])
 def test_blacklisted_target_fails(instantiate_func: Any, target: str) -> None:
     cfg = OmegaConf.create({"foo": {"_target_": target}})
@@ -1618,6 +1937,171 @@ class ItemOperationProbe:
 
 def config_with_objects(value: Any) -> Any:
     return OmegaConf.structured(value, flags={"allow_objects": True})
+
+
+class CallableClass:
+    def __call__(self) -> str:
+        return "callable class"
+
+
+def test_direct_functools_partial_target_warns_in_legacy_mode() -> None:
+    cfg = {"_target_": "functools.partial", "_args_": [pow], "exp": 2}
+
+    with warns(UserWarning) as records:
+        factory = _instantiate2.instantiate(config_with_objects(cfg))
+
+    assert factory(3) == 9
+    assert any(
+        "Using '_target_: functools.partial' is deprecated" in str(record.message) and "use '_partial_: true' instead" in str(record.message)
+        for record in records
+    )
+
+
+def test_direct_partial_warns_with_unsafe_disable_execution_checks() -> None:
+    cfg = {"_target_": "functools.partial", "_args_": [pow], "exp": 2}
+
+    with warns(UserWarning, match=r"Using '_target_: functools\.partial'"):
+        factory = _instantiate2.instantiate(
+            config_with_objects(cfg),
+            _execution_whitelist_=UNSAFE_DISABLE_EXECUTION_CHECKS,
+        )
+
+    assert factory(3) == 9
+
+
+def test_execution_whitelist_applies_to_callable_targets() -> None:
+    cfg = {"_target_": AClass, "a": 10, "b": 20, "c": 30}
+    with warns(UserWarning, match="_execution_whitelist_"):
+        assert _instantiate2.instantiate(cfg) == AClass(a=10, b=20, c=30)
+
+    assert _instantiate2.instantiate(cfg, _execution_whitelist_="lerna.tests.instantiate.AClass") == AClass(a=10, b=20, c=30)
+
+    cfg = OmegaConf.create(
+        {"_target_": module_function, "x": 10},
+        flags={"allow_objects": True},
+    )
+    with warns(UserWarning, match="_execution_whitelist_"):
+        assert _instantiate2.instantiate(cfg) == 10
+
+    with raises(
+        InstantiationException,
+        match=("Target 'lerna.tests.instantiate.module_function' is not in the Hydra execution whitelist"),
+    ):
+        _instantiate2.instantiate(cfg, _execution_whitelist_=[])
+
+    assert _instantiate2.instantiate(cfg, _execution_whitelist_="lerna.tests.instantiate.module_function") == 10
+
+    cfg = OmegaConf.create(
+        {"_target_": eval, "_args_": ["1+2"]},
+        flags={"allow_objects": True},
+    )
+    with raises(
+        InstantiationException,
+        match="Target 'builtins.eval' is blacklisted",
+    ):
+        _instantiate2.instantiate(cfg)
+
+    target = CallableClass()
+    cfg = OmegaConf.create(
+        {"_target_": target},
+        flags={"allow_objects": True},
+    )
+    assert _instantiate2.instantiate(cfg, _execution_whitelist_=f"{__name__}.CallableClass") == "callable class"
+
+    cfg = {"_target_": target}
+    assert (
+        _instantiate2.instantiate(
+            config_with_objects(cfg),
+            _execution_whitelist_=f"{__name__}.CallableClass",
+        )
+        == "callable class"
+    )
+
+
+def test_non_recursive_explicit_object_config_preserves_callable_target(
+    instantiate_func: Any,
+) -> None:
+    target = CallableClass()
+
+    result = instantiate_func(
+        config_with_objects(
+            {
+                "_target_": "lerna.tests.instantiate.ArgsClass",
+                "_recursive_": False,
+                "payload": {"_target_": target},
+            }
+        )
+    )
+
+    payload = result.kwargs["payload"]
+    assert OmegaConf.is_dict(payload)
+    assert payload["_target_"] is target
+
+
+def test_callable_target_does_not_alias_literal_target_string(
+    instantiate_func: Any,
+) -> None:
+    target = CallableClass()
+    cfg = {
+        "_target_": "lerna.tests.instantiate.ArgsClass",
+        "callable": {"_target_": target},
+        "literal": {"_target_": "__hydra_callable_target_0__"},
+    }
+
+    with raises(
+        InstantiationException,
+        match="Error locating target '__hydra_callable_target_0__'",
+    ):
+        instantiate_func(config_with_objects(cfg))
+
+
+def test_config_cannot_return_frame_locals() -> None:
+    generator = (secret for secret in ["HYDRA_FRAME_SECRET"])
+    next(generator)
+    frame = cast(Any, generator).gi_frame
+    assert frame is not None
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        with raises(InstantiationException, match="implementation metadata"):
+            _instantiate2.instantiate(
+                config_with_objects(
+                    {
+                        "_target_": "builtins.getattr",
+                        "_args_": [frame, "f_locals"],
+                    }
+                )
+            )
+
+    generator.close()
+
+
+def test_builtin_setattr_and_delattr_allow_application_objects() -> None:
+    receiver = types.SimpleNamespace(marker="safe")
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        _instantiate2.instantiate(
+            config_with_objects(
+                {
+                    "_target_": "builtins.setattr",
+                    "_convert_": "all",
+                    "_args_": [receiver, "marker", "changed"],
+                }
+            )
+        )
+        assert receiver.marker == "changed"
+
+        _instantiate2.instantiate(
+            config_with_objects(
+                {
+                    "_target_": "builtins.delattr",
+                    "_convert_": "all",
+                    "_args_": [receiver, "marker"],
+                }
+            )
+        )
+        assert not hasattr(receiver, "marker")
 
 
 @mark.parametrize(
@@ -1780,6 +2264,31 @@ def test_two_argument_iter_can_be_explicitly_authorized() -> None:
     result = _instantiate2.instantiate(config_with_objects(cfg), _execution_whitelist_="builtins.iter")
     assert calls == []
     assert next(result) == 1
+    assert calls == ["called"]
+
+
+def test_partial_call_target_reauthorizes_effective_callable() -> None:
+    calls: list[str] = []
+
+    def callback() -> None:
+        calls.append("called")
+
+    cfg = {
+        "_target_": "functools.partial.__call__",
+        "_args_": [partial(callback)],
+    }
+    with raises(
+        InstantiationException,
+        match="callback.*not in the Hydra execution whitelist",
+    ):
+        _instantiate2.instantiate(config_with_objects(cfg), _execution_whitelist_="functools.partial.__call__")
+
+    assert calls == []
+    callback_target = execution_policy._get_resolved_target_name_for_check(callback)
+    _instantiate2.instantiate(
+        config_with_objects(cfg),
+        _execution_whitelist_=["functools.partial.__call__", callback_target],
+    )
     assert calls == ["called"]
 
 
@@ -2050,6 +2559,22 @@ def test_getattr_map_dispatch_chain_is_rejected() -> None:
         )
 
 
+def test_getattr_unwraps_partial_callable_result() -> None:
+    cfg = {
+        "_target_": "builtins.getattr",
+        "_args_": [partial(eval), "__call__"],
+    }
+
+    with (
+        warns(UserWarning, match="_execution_whitelist_"),
+        raises(
+            InstantiationException,
+            match=r"Target 'builtins\.eval'.*blacklisted",
+        ),
+    ):
+        _instantiate2.instantiate(config_with_objects(cfg))
+
+
 @mark.parametrize("target", ["functools.partial", f"{__name__}.partial"])
 def test_execution_whitelist_authorizes_functools_partial_and_effective_callable(target: str) -> None:
     cfg = {"_target_": target, "_args_": [pow], "exp": 2}
@@ -2061,6 +2586,19 @@ def test_execution_whitelist_authorizes_functools_partial_and_effective_callable
         )
 
     assert factory(3) == 9
+
+
+def test_execution_whitelist_checks_functools_partial_effective_callable() -> None:
+    cfg = {"_target_": "functools.partial", "_args_": [pow], "exp": 2}
+
+    with (
+        warns(UserWarning, match=r"Using '_target_: functools\.partial'"),
+        raises(
+            InstantiationException,
+            match=r"Target 'builtins\.pow'.*not in the Hydra execution whitelist",
+        ),
+    ):
+        _instantiate2.instantiate(config_with_objects(cfg), _execution_whitelist_="functools.partial")
 
 
 @mark.parametrize("target", ["functools.partial.__new__", f"{__name__}.partial.__new__"])
@@ -2076,6 +2614,72 @@ def test_execution_whitelist_authorizes_functools_partial_constructor(target: st
     assert factory(3) == 9
 
 
+@mark.parametrize("execution_whitelist", [None, ["functools.partial.__new__", "builtins.len"]])
+def test_functools_partial_constructor_rejects_subclass_with_spoofed_func(
+    execution_whitelist: Any,
+) -> None:
+    spoofed_partial = type(
+        "SpoofedPartial",
+        (partial,),
+        {"func": property(lambda _: len)},
+    )
+    cfg = {
+        "_target_": "functools.partial.__new__",
+        "_args_": [spoofed_partial, eval],
+    }
+
+    with (
+        warns(UserWarning),
+        raises(InstantiationException, match="cannot return partial subclasses"),
+    ):
+        _instantiate2.instantiate(config_with_objects(cfg), _execution_whitelist_=execution_whitelist)
+
+
+def test_unsafe_disable_execution_checks_permits_partial_subclass() -> None:
+    spoofed_partial = type(
+        "SpoofedPartial",
+        (partial,),
+        {"func": property(lambda _: len)},
+    )
+    cfg = {
+        "_target_": "functools.partial.__new__",
+        "_args_": [spoofed_partial, eval],
+    }
+
+    with warns(UserWarning, match=r"Using '_target_: functools\.partial'"):
+        factory = _instantiate2.instantiate(
+            config_with_objects(cfg),
+            _execution_whitelist_=UNSAFE_DISABLE_EXECUTION_CHECKS,
+        )
+
+    assert factory("1 + 2") == 3
+
+
+def test_direct_functools_partial_applies_legacy_blacklist_to_callable() -> None:
+    cfg = {"_target_": "functools.partial", "_args_": [eval]}
+
+    with (
+        warns(UserWarning),
+        raises(
+            InstantiationException,
+            match=r"Target 'builtins\.eval'.*blacklisted",
+        ),
+    ):
+        _instantiate2.instantiate(config_with_objects(cfg))
+
+
+def test_unsafe_disable_checks_permit_blacklisted_partial_callable() -> None:
+    cfg = {"_target_": "functools.partial", "_args_": [eval]}
+
+    with warns(UserWarning, match=r"Using '_target_: functools\.partial'"):
+        factory = _instantiate2.instantiate(
+            config_with_objects(cfg),
+            _execution_whitelist_=UNSAFE_DISABLE_EXECUTION_CHECKS,
+        )
+
+    assert factory("1 + 2") == 3
+
+
 def test_callable_result_from_any_target_requires_authorization() -> None:
     cfg = {
         "_target_": "builtins.dict.get",
@@ -2086,6 +2690,36 @@ def test_callable_result_from_any_target_requires_authorization() -> None:
     with raises(
         InstantiationException,
         match=r"Target 'builtins\.eval'.*not in the Hydra execution whitelist",
+    ):
+        _instantiate2.instantiate(config_with_objects(cfg), _execution_whitelist_="builtins.dict.get")
+
+
+def test_callable_result_from_any_target_allows_authorized_callable() -> None:
+    cfg = {
+        "_target_": "builtins.dict.get",
+        "_args_": [{"pow": pow}, "pow"],
+        "_convert_": "all",
+    }
+
+    assert (
+        _instantiate2.instantiate(
+            config_with_objects(cfg),
+            _execution_whitelist_=["builtins.dict.get", "builtins.pow"],
+        )
+        is pow
+    )
+
+
+def test_callable_result_producer_whitelist_does_not_authorize_result() -> None:
+    cfg = {
+        "_target_": "builtins.dict.get",
+        "_args_": [{"remove": os.remove}, "remove"],
+        "_convert_": "all",
+    }
+
+    with raises(
+        InstantiationException,
+        match=r"Target 'os\.remove'.*not in the Hydra execution whitelist",
     ):
         _instantiate2.instantiate(config_with_objects(cfg), _execution_whitelist_="builtins.dict.get")
 
@@ -2275,6 +2909,21 @@ def test_resolved_partial_target_substitutes_placeholder_before_guard_in_legacy_
         )
 
     assert initialized_subclasses == []
+
+
+@mark.skipif(
+    not hasattr(functools, "Placeholder"),
+    reason="functools.Placeholder requires Python 3.14",
+)
+def test_resolved_partial_target_preserves_unfilled_placeholder_error() -> None:
+    placeholder = functools.Placeholder
+    target = partial(pow, placeholder, 2)
+
+    with raises(TypeError, match="missing positional arguments in 'partial' call"):
+        _instantiate2.instantiate(
+            config_with_objects({"_target_": target}),
+            _execution_whitelist_="builtins.pow",
+        )
 
 
 def test_metaclass_constructor_method_is_not_allowed_in_legacy_mode() -> None:
