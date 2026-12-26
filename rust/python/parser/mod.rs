@@ -10,7 +10,7 @@ use lerna::{
     ChoiceSweep as RustChoiceSweep, FunctionCallback, IntervalSweep as RustIntervalSweep,
     Override as RustOverride, OverrideParser as RustOverrideParser,
     OverrideValue as RustOverrideValue, ParsedElement as RustParsedElement,
-    RangeSweep as RustRangeSweep, ValueType as RustValueType,
+    RangeCast as RustRangeCast, RangeSweep as RustRangeSweep, ValueType as RustValueType,
 };
 
 use crate::override_types::{PyKey, PyOverrideType, PyQuotedString, PyValueType};
@@ -520,6 +520,15 @@ fn range_sweep_to_py(py: Python<'_>, rs: &RustRangeSweep) -> PyResult<Py<PyDict>
     dict.set_item("step", rs.step)?;
     dict.set_item("shuffle", rs.shuffle)?;
     dict.set_item("is_int", rs.is_int)?;
+    let casts: Vec<&str> = rs
+        .casts
+        .iter()
+        .map(|cast| match cast {
+            RustRangeCast::Int => "int",
+            RustRangeCast::Float => "float",
+        })
+        .collect();
+    dict.set_item("casts", casts)?;
 
     // Convert tags to a set
     let tags = PySet::empty(py)?;

@@ -13,6 +13,7 @@ not used - the Rust parser has built-in functions (choice, range, sort, etc.).
 import sys
 from typing import Any
 
+from lerna._internal.grammar import grammar_functions
 from lerna._internal.grammar.functions import Functions
 from lerna.core.config_loader import ConfigLoader
 from lerna.core.override_parser.types import (
@@ -361,6 +362,7 @@ def _rust_dict_to_override(
                 stop=stop,
                 step=step,
                 shuffle=raw_value.get("shuffle", False),
+                transformers=tuple(getattr(grammar_functions, f"cast_{name}") for name in raw_value.get("casts", ())),
             )
         elif sweep_type == "interval_sweep":
             # For interval sweep, convert floats to ints only if is_int flag is set

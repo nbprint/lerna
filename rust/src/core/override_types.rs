@@ -186,6 +186,13 @@ impl Sweep for ChoiceSweep {
     }
 }
 
+/// A cast applied to each value of a range sweep
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum RangeCast {
+    Int,
+    Float,
+}
+
 /// A range sweep (e.g., "x=range(1,10)")
 #[derive(Clone, Debug, PartialEq)]
 pub struct RangeSweep {
@@ -194,8 +201,10 @@ pub struct RangeSweep {
     pub stop: Option<f64>,
     pub step: f64,
     pub shuffle: bool,
-    /// Whether all values should be treated as integers (from int() cast or integer input)
+    /// Whether start, stop and step were all written as integers
     pub is_int: bool,
+    /// Casts applied in order to each generated value (from int() and float())
+    pub casts: Vec<RangeCast>,
 }
 
 impl Default for RangeSweep {
@@ -207,6 +216,7 @@ impl Default for RangeSweep {
             step: 1.0,
             shuffle: false,
             is_int: false,
+            casts: Vec::new(),
         }
     }
 }
