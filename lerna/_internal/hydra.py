@@ -25,6 +25,7 @@ from lerna.core.utils import (
     setup_globals,
     simple_stdout_log_config,
 )
+from lerna.errors import ConfigCompositionException
 from lerna.plugins.completion_plugin import CompletionPlugin
 from lerna.plugins.config_source import ConfigSource
 from lerna.plugins.launcher import Launcher
@@ -81,19 +82,15 @@ class Hydra:
         self,
         config_name: str | None,
         overrides: list[str],
-    ) -> Any:
-        try:
-            cfg = self.compose_config(
-                config_name=config_name,
-                overrides=overrides,
-                with_log_configuration=False,
-                run_mode=RunMode.MULTIRUN,
-                validate_sweep_overrides=False,
-                run_callback=False,
-            )
-            return cfg.hydra.mode
-        except Exception:  # noqa: BLE001
+    ) -> RunMode | None:
+        mode = self.config_loader.get_mode(config_name, overrides)
+        if mode is None:
             return None
+        if isinstance(mode, RunMode):
+            return mode
+        if isinstance(mode, str) and mode in RunMode.__members__:
+            return RunMode[mode]
+        raise ConfigCompositionException(f"Invalid hydra.mode {mode!r}; expected RUN or MULTIRUN")
 
     def run(
         self,
@@ -111,8 +108,10 @@ class Hydra:
         )
         if cfg.hydra.mode is None:
             cfg.hydra.mode = RunMode.RUN
-        else:
-            assert cfg.hydra.mode == RunMode.RUN
+        elif cfg.hydra.mode != RunMode.RUN:
+            raise ConfigCompositionException(
+                "hydra.mode changed during config composition; set it directly in the primary config or on the command line"
+            )
 
         callbacks = Callbacks(cfg)
         callbacks.on_run_start(config=cfg, config_name=config_name)
@@ -159,6 +158,12 @@ class Hydra:
             run_mode=RunMode.MULTIRUN,
             activate_config_repository=True,
         )
+        if cfg.hydra.mode is None:
+            cfg.hydra.mode = RunMode.MULTIRUN
+        elif cfg.hydra.mode != RunMode.MULTIRUN:
+            raise ConfigCompositionException(
+                "hydra.mode changed during config composition; set it directly in the primary config or on the command line"
+            )
 
         # Install the composed controller config so controller-side components
         # (callbacks, sweeper, launcher) can resolve ${hydra:...} interpolations
