@@ -15,6 +15,7 @@ from typing import Any
 
 from lerna._internal.grammar import grammar_functions
 from lerna._internal.grammar.functions import Functions
+from lerna._internal.omegaconf_compat import _HAS_ESCAPED_KEYS
 from lerna.core.config_loader import ConfigLoader
 from lerna.core.override_parser.types import (
     ChoiceSweep,
@@ -391,8 +392,6 @@ def _rust_dict_to_override(
             # extend_list() can only be used with CHANGE type (no prefix)
             # Using +key=extend_list() or ++key=extend_list() is invalid
             if override_type in (OverrideType.ADD, OverrideType.FORCE_ADD):
-                from lerna.errors import OverrideParseException
-
                 raise OverrideParseException(override=data.get("input_line", ""), message="Trying to use override symbols when extending a list")
             # Convert list extension values and change override type
             # Unquote top-level QuotedStrings (similar to choice handling)
@@ -418,6 +417,12 @@ def _rust_dict_to_override(
             value = raw_value
     else:
         value = raw_value
+
+    if "\\" in data["key_or_group"] and not _HAS_ESCAPED_KEYS:
+        raise OverrideParseException(
+            override=data.get("input_line", ""),
+            message="Escaped characters in an override key need OmegaConf 2.4 or newer",
+        )
 
     override = Override(
         type=override_type,

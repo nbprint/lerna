@@ -4,7 +4,10 @@ import inspect
 from typing import Any
 
 from omegaconf import Container, OmegaConf
+from omegaconf._utils import split_key
 
+# OmegaConf 2.4 reads \., \[, \] and \= in a key as literal characters
+_HAS_ESCAPED_KEYS = split_key(r"a\.b") == ["a.b"]
 _HAS_MISSING_LITERALS = inspect.signature(OmegaConf.is_missing).parameters["key"].default is not inspect.Parameter.empty
 
 

@@ -283,61 +283,88 @@ impl OverrideParser {
         })
     }
 
-    /// Length of the bracket path at the current position, if there is one.
+    /// Length of the value path at the current position, if there is one.
     ///
-    /// A bracket path is a key or dot path followed by a bracket segment, and then any
-    /// number of bracket segments and dot segments: `items[0]`, `a.b[key].c[-1]`.
+    /// A value path is a dot path that has a bracket segment or an escaped character
+    /// (`\.`, `\[`, `\]` or `\=`): `items[0]`, `a.b[key].c[-1]`, `obj.a\.b`.
     fn value_path_len(&self) -> Option<usize> {
         let s = &self.input[self.pos..];
-        let is_key_char = |c: &char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '$');
-        let name = |i: usize| -> Option<usize> {
-            let first = s.get(i)?;
-            if !(first.is_ascii_alphabetic() || matches!(first, '_' | '$')) {
-                return None;
-            }
-            Some(i + 1 + s[i + 1..].iter().take_while(|c| is_key_char(c)).count())
-        };
-        let index = |i: usize| -> Option<usize> {
-            let first = s.get(i)?;
-            if !first.is_ascii_digit() {
-                return None;
-            }
-            let mut end = i + 1;
-            if *first != '0' {
-                loop {
-                    let skip = usize::from(s.get(end) == Some(&'_'));
-                    if s.get(end + skip).is_some_and(char::is_ascii_digit) {
-                        end += skip + 1;
-                    } else {
-                        break;
+        // End of the run of key characters and escapes at `i`, and whether it has an escape
+        let run = |i: usize| -> (usize, bool) {
+            let mut end = i;
+            let mut escaped = false;
+            loop {
+                match s.get(end) {
+                    Some(c) if c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '$') => {
+                        end += 1
                     }
+                    Some('\\') if matches!(s.get(end + 1), Some('.' | '[' | ']' | '=')) => {
+                        end += 2;
+                        escaped = true;
+                    }
+                    _ => return (end, escaped),
                 }
             }
-            Some(end)
         };
-        let segment = |i: usize| name(i).or_else(|| index(i));
+        let is_index = |digits: &[char]| -> bool {
+            match digits {
+                ['0'] => true,
+                [first, rest @ ..] if first.is_ascii_digit() && *first != '0' => {
+                    let mut previous = '0';
+                    rest.iter().all(|c| {
+                        let valid = c.is_ascii_digit() || (*c == '_' && previous != '_');
+                        previous = *c;
+                        valid
+                    }) && previous != '_'
+                }
+                _ => false,
+            }
+        };
+        // A segment is a name, an unsigned integer, or any run that has an escape
+        let segment = |i: usize| -> Option<(usize, bool)> {
+            let (end, escaped) = run(i);
+            let first = s.get(i)?;
+            let valid = escaped
+                || (end > i
+                    && (first.is_ascii_alphabetic()
+                        || matches!(first, '_' | '$')
+                        || is_index(&s[i..end])));
+            valid.then_some((end, escaped))
+        };
         let bracket = |i: usize| -> Option<usize> {
             if s.get(i) != Some(&'[') {
                 return None;
             }
-            let len = s[i + 1..].iter().take_while(|c| is_key_char(c)).count();
-            (len > 0 && s.get(i + 1 + len) == Some(&']')).then_some(i + len + 2)
+            let (end, _) = run(i + 1);
+            (end > i + 1 && s.get(end) == Some(&']')).then_some(end + 1)
         };
 
-        let mut end = segment(0)?;
-        let mut segments = 1;
-        while s.get(end) == Some(&'.') {
-            end = segment(end + 1)?;
-            segments += 1;
+        // The path up to its first bracket or escaped segment
+        let mut start = 0;
+        let mut end;
+        loop {
+            let (segment_end, escaped) = segment(start)?;
+            end = segment_end;
+            if escaped {
+                break;
+            }
+            match s.get(end) {
+                Some('.') => start = end + 1,
+                Some('[') => {
+                    // A lone integer cannot be followed by a bracket
+                    if start == 0 && s[0].is_ascii_digit() {
+                        return None;
+                    }
+                    end = bracket(end)?;
+                    break;
+                }
+                _ => return None,
+            }
         }
-        if segments == 1 && name(0).is_none() {
-            return None;
-        }
-        end = bracket(end)?;
         loop {
             let next = match s.get(end) {
                 Some('[') => bracket(end),
-                Some('.') => segment(end + 1),
+                Some('.') => segment(end + 1).map(|(end, _)| end),
                 _ => None,
             };
             match next {
@@ -3315,6 +3342,9 @@ mod tests {
             "obj[20s_labels]",
             "a.b-c[k].d.0[1_0]",
             "$a[$b]",
+            r"a\.b",
+            r"0.20s\=x",
+            r"obj[a\]b].c\[0\]",
         ] {
             let result = OverrideParser::parse(&format!("{key}=1")).unwrap();
             assert_eq!(result.key.key_or_group, key);
@@ -3341,6 +3371,11 @@ mod tests {
             "obj['a']",
             "obj[a][b",
             "obj[a]..b",
+            r"a\b",
+            r"a\.b/c",
+            r"a\.b@pkg",
+            "a.01[0]",
+            "a.1_[0]",
         ] {
             assert!(OverrideParser::parse(&format!("{key}=x")).is_err(), "{key}");
         }
