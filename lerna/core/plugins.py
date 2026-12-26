@@ -191,7 +191,7 @@ class Plugins(metaclass=Singleton):
         scanned_plugins: list[type[Plugin]] = []
 
         for mdl in modules:
-            for importer, modname, ispkg in pkgutil.walk_packages(path=mdl.__path__, prefix=mdl.__name__ + ".", onerror=lambda x: None):
+            for _, modname, _ in pkgutil.walk_packages(path=mdl.__path__, prefix=mdl.__name__ + ".", onerror=lambda x: None):
                 try:
                     module_name = modname.rsplit(".", 1)[-1]
                     # If module's name starts with "_", do not load the module.
@@ -207,16 +207,7 @@ class Plugins(metaclass=Singleton):
                     import_time = timer()
 
                     with warnings.catch_warnings(record=True) as recorded_warnings:
-                        spec = importer.find_spec(modname)  # type: ignore[call-arg]  # ty: ignore[missing-argument]
-                        assert spec is not None
-                        if modname in sys.modules:
-                            loaded_mod = sys.modules[modname]
-                        else:
-                            loaded_mod = importlib.util.module_from_spec(spec)
-                        if loaded_mod is not None:
-                            assert spec.loader is not None
-                            spec.loader.exec_module(loaded_mod)
-                            sys.modules[modname] = loaded_mod
+                        loaded_mod = importlib.import_module(modname)
 
                     import_time = timer() - import_time
                     if len(recorded_warnings) > 0:
