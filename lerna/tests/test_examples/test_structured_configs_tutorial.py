@@ -29,9 +29,11 @@ def test_1_basic_run(tmpdir: Path) -> None:
 
 
 def test_1_basic_run_with_override_error(tmpdir: Path) -> None:
+    # OmegaConf 2.4 suggests the closest existing key
+    suggestion = ". Did you mean: 'port'?" if hasattr(OmegaConf, "is_tuple") else ""
     expected = dedent(
-        """\
-        Key 'pork' not in 'MySQLConfig'
+        f"""\
+        Key 'pork' not in 'MySQLConfig'{suggestion}
             full_key: pork
             object_type=MySQLConfig"""
     )
