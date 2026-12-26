@@ -10,7 +10,7 @@ from lerna.main import main
 from lerna.types import TaskFunction
 
 from .compose import compose, compose_with_provenance
-from .initialize import initialize, initialize_config_dir, initialize_config_module
+from .initialize import initialize, initialize_config_dir, initialize_config_module, initialize_config_search_path
 from .provenance import (
     CompositionOperation,
     CompositionResult,
@@ -60,6 +60,7 @@ __all__ = [
     "initialize",
     "initialize_config_dir",
     "initialize_config_module",
+    "initialize_config_search_path",
     "main",
     "utils",
 ]
