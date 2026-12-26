@@ -51,6 +51,7 @@ develop = [
     "pytest",
     "pytest-cov",
     "ruff",
+    "setuptools",
     "twine",
     "ty",
     "uv",

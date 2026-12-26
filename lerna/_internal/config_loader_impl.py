@@ -116,9 +116,9 @@ class ConfigLoaderImpl(ConfigLoader):
             if source.provider == "main" and not source.available():
                 if source.scheme() == "pkg":
                     if source.path == "":
-                        msg = "Primary config module is empty.\nPython requires resources to be in a module with an __init__.py file"
+                        msg = "Primary config module is empty.\nSpecify an importable regular Python package containing configs."
                     else:
-                        msg = f"Primary config module '{source.path}' not found.\nCheck that it's correct and contains an __init__.py file"
+                        msg = f"Primary config module '{source.path}' not found.\nCheck that it's an importable regular Python package containing configs."
                 else:
                     msg = f"Primary config directory not found.\nCheck that the config directory '{source.path}' exists and readable"
 
