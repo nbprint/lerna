@@ -15,6 +15,7 @@ from omegaconf import DictConfig, OmegaConf
 from pytest import mark, param, raises
 
 from lerna import TaskFunction
+from lerna._internal.omegaconf_compat import _register_resolver
 from lerna.errors import HydraException
 from lerna.test_utils.test_utils import (
     TSweepRunner,
@@ -278,7 +279,7 @@ class LauncherTestSuite:
         def my_custom_resolver() -> Any:
             return "foo"
 
-        OmegaConf.register_new_resolver("my_custom_resolver", my_custom_resolver)
+        _register_resolver("my_custom_resolver", my_custom_resolver)
         with sweep:
             assert sweep.returns is not None
             job_ret = sweep.returns[0]

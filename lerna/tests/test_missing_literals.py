@@ -18,7 +18,6 @@ from lerna.test_utils.test_utils import run_python_script
 from lerna.types import RunMode
 from lerna.utils import instantiate
 
-pytestmark = mark.filterwarnings(r"ignore:register_new_resolver\(\) is deprecated:UserWarning:lerna.core.utils")
 requires_missing_literals = mark.skipif(not hasattr(OmegaConf, "structural_equality"), reason="OmegaConf lacks escaped missing literals")
 
 
