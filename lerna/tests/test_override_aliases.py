@@ -367,3 +367,39 @@ def test_cli_multirun_and_canonical_history(configs: Path) -> None:
 def test_cli_error_names_alias(configs: Path) -> None:
     err = run_with_error(cli(configs, "added=1"))
     assert "'added=1' -> 'trainer.new=1'" in err
+
+
+@pytest.mark.parametrize("new_overrides, expected", [([], 32), (["bs=64"], 64)])
+@pytest.mark.parametrize(
+    "inspection",
+    [[], ["--cfg", "job"], ["--help"], ["--info", "config"], ["--info", "aliases"]],
+)
+def test_rerun_does_not_expand_saved_overrides(configs: Path, new_overrides: list[str], expected: int, inspection: list[str]) -> None:
+    output = configs / "job"
+    run_python_script(cli(configs, "bs=32", f"hydra.run.dir={normalize_path_for_override(output)}"))
+    primary = OmegaConf.load(configs / "aliases.yaml")
+    primary.hydra.aliases["trainer.batch_size"] = "step"
+    OmegaConf.save(primary, configs / "aliases.yaml")
+    out, err = run_python_script(
+        [
+            "lerna/tests/test_apps/app_with_cfg_groups/my_app.py",
+            "--config-dir",
+            str(configs),
+            "--experimental-rerun",
+            str(output),
+            *inspection,
+            *new_overrides,
+        ]
+    )
+    if inspection == ["--info", "aliases"]:
+        assert "trainer.batch_size=32 -> trainer.batch_size=32" in out
+        if new_overrides:
+            assert "bs=64 -> trainer.batch_size=64" in out
+    elif inspection:
+        assert f"batch_size: {expected}" in out
+        assert "step: 2" in out
+    else:
+        saved = OmegaConf.load(output / ".hydra" / "config.yaml")
+        assert saved.trainer.batch_size == expected
+        assert saved.step == 2
+    assert err == ""
