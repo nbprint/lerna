@@ -9,6 +9,7 @@ from typing import Any
 from omegaconf import OmegaConf
 from pytest import fixture, mark
 
+from lerna._internal.utils import _get_rerun_overrides
 from lerna.core.override_parser.types import Quote, QuotedString
 from lerna.test_utils.test_utils import normalize_path_for_override, run_python_script
 
@@ -123,3 +124,23 @@ def test_rerun_does_not_repeat_decorator_overrides(rerun_app: Path, tmp_path: Pa
     result = run_app(app, "--experimental-rerun", str(output_dir))
     assert result["config"]["db"]["driver"] == "mysql"
     assert result["config"]["extra"] == 1
+
+
+def test_rerun_overrides_from_saved_job(tmp_path: Path) -> None:
+    metadata_dir = tmp_path / ".hydra"
+    metadata_dir.mkdir()
+    saved_job = {"config_name": "config", "id": "job [1]", "num": 3}
+    OmegaConf.save({"hydra": {"overrides": {"hydra": ["hydra.job.name=saved"]}, "job": saved_job}}, metadata_dir / "hydra.yaml")
+    OmegaConf.save(["value=saved"], metadata_dir / "overrides.yaml")
+
+    config_name, overrides = _get_rerun_overrides(str(tmp_path))
+
+    assert config_name == "config"
+    assert overrides == [
+        "hydra.job.name=saved",
+        "value=saved",
+        'hydra.job.id="job [1]"',
+        "hydra.job.num=3",
+        "hydra.mode=RUN",
+        f"hydra.run.dir={QuotedString(str(tmp_path.resolve()), Quote.double).with_quotes()}",
+    ]
