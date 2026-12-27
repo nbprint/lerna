@@ -8,7 +8,8 @@ from collections import defaultdict
 from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Any
 
-from omegaconf import Container, DictConfig, OmegaConf, flag_override
+from omegaconf import MISSING, Container, DictConfig, ListConfig, OmegaConf, flag_override
+from omegaconf.errors import InterpolationToMissingValueError
 
 from lerna._internal.execution_policy import _get_active_execution_whitelist
 from lerna._internal.utils import get_column_widths, run_and_report
@@ -46,6 +47,41 @@ if TYPE_CHECKING:
     from .defaults_list import DefaultsList
 
 log: logging.Logger | None = None
+
+
+def _resolve_node_interpolations(cfg: Any) -> None:
+    if cfg._is_missing() or cfg._is_none():
+        return
+
+    if isinstance(cfg, DictConfig):
+        keys: Sequence[Any] = list(cfg.keys())
+    else:
+        assert isinstance(cfg, ListConfig)
+        keys = range(len(cfg))
+
+    for key in keys:
+        if OmegaConf.is_missing(cfg, key):
+            continue
+
+        node = cfg._get_node(key)
+        if isinstance(node, Container):
+            _resolve_node_interpolations(node)
+            continue
+
+        try:
+            cfg[key] = cfg[key]
+        except InterpolationToMissingValueError:
+            cfg[key] = MISSING
+
+
+def _resolve_for_cfg_output(cfg: Container) -> None:
+    # OmegaConf 2.4 raises on an interpolation to a missing value, where older
+    # versions leave the value missing.
+    try:
+        OmegaConf.resolve(cfg)
+    except InterpolationToMissingValueError:
+        with flag_override(cfg, ["readonly", "struct"], False):
+            _resolve_node_interpolations(cfg)
 
 
 class Hydra:
@@ -273,7 +309,7 @@ class Hydra:
             if package is not None:
                 print(f"# @package {package}")
             if resolve:
-                OmegaConf.resolve(ret)
+                _resolve_for_cfg_output(ret)
             sys.stdout.write(OmegaConf.to_yaml(ret))
 
     @staticmethod

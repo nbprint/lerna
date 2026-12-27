@@ -21,6 +21,7 @@ from typing import Any, cast
 
 from omegaconf import DictConfig, OmegaConf, open_dict, read_write
 
+from lerna._internal.omegaconf_compat import _register_resolver
 from lerna.core.hydra_config import HydraConfig
 from lerna.core.singleton import Singleton
 from lerna.types import HydraContext, TaskFunction
@@ -302,13 +303,13 @@ def get_valid_filename(s: str) -> str:
 
 def setup_globals() -> None:
     # please add documentation when you add a new resolver
-    OmegaConf.register_new_resolver(
+    _register_resolver(
         "now",
         lambda pattern: datetime.now().strftime(pattern),
         use_cache=True,
         replace=True,
     )
-    OmegaConf.register_new_resolver(
+    _register_resolver(
         "hydra",
         lambda path: OmegaConf.select(cast(DictConfig, HydraConfig.get()), path),
         replace=True,
@@ -320,7 +321,7 @@ def setup_globals() -> None:
         "minor": f"{vi[0]}.{vi[1]}",
         "micro": f"{vi[0]}.{vi[1]}.{vi[2]}",
     }
-    OmegaConf.register_new_resolver("python_version", lambda level="minor": version_dict.get(level), replace=True)
+    _register_resolver("python_version", lambda level="minor": version_dict.get(level), replace=True)
 
 
 class JobStatus(Enum):
