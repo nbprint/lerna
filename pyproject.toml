@@ -33,6 +33,7 @@ classifiers = [
 
 dependencies = [
     "omegaconf>=2.2.3,<3; sys_platform != 'emscripten'",
+    "pyyaml>=5.1.0",
 ]
 
 [project.optional-dependencies]
