@@ -161,13 +161,16 @@ fn special(value: &ConfigValue) -> Option<Content> {
 }
 
 /// The name of the enum member that a value selects: the name itself, with or without
-/// the enum name in front, or the integer value of a member.
+/// the enum name in front, or the value of a member.
 fn enum_member(reference: EnumRef, value: &ConfigValue) -> Result<ConfigValue> {
     let def = reference.def();
     let found = match value {
         ConfigValue::String(text) => {
             let name = text.strip_prefix(&format!("{}.", def.name)).unwrap_or(text);
-            def.members.iter().find(|(member, _)| member == name)
+            def.members
+                .iter()
+                .find(|(member, _)| member == name)
+                .or_else(|| def.members.iter().find(|(_, member)| member == value))
         }
         ConfigValue::Int(_) => def.members.iter().find(|(_, member)| member == value),
         _ => None,

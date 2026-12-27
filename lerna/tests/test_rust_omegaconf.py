@@ -8,7 +8,8 @@ Tests are adapted from omry/omegaconf test suite.
 import enum
 import pathlib
 import typing
-from dataclasses import dataclass, field, make_dataclass
+import warnings
+from dataclasses import dataclass, field, fields, is_dataclass, make_dataclass
 from typing import Any
 
 import attr
@@ -665,9 +666,29 @@ class TestStructuredConfigs:
     """Dataclasses, attrs classes and enums as config schemas."""
 
     @staticmethod
+    def plain(value: Any) -> Any:
+        """A result without the differences between omegaconf 2.3 and 2.4.
+
+        omegaconf 2.4 keeps tuples and gives `NoneType` as the type of None.
+        """
+        plain = TestStructuredConfigs.plain
+        if value is type(None):
+            return None
+        if isinstance(value, dict):
+            return {key: plain(item) for key, item in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [plain(item) for item in value]
+        if is_dataclass(value) and not isinstance(value, type):
+            return type(value), {item.name: plain(getattr(value, item.name)) for item in fields(value)}
+        return value
+
+    @staticmethod
     def outcome(case: Any, api: Any) -> Any:
         try:
-            return case(api)
+            with warnings.catch_warnings():
+                # omegaconf 2.4 deprecates converting a value on assignment.
+                warnings.simplefilter("ignore", FutureWarning)
+                return TestStructuredConfigs.plain(case(api))
         except Exception as error:  # noqa: BLE001
             # omegaconf derives its key and type errors from the builtin ones raised here.
             for base in (KeyError, AttributeError, TypeError):
@@ -680,6 +701,22 @@ class TestStructuredConfigs:
         import omegaconf
 
         assert self.outcome(case, rust_omegaconf) == self.outcome(case, omegaconf)
+
+    def test_enum_field_accepts_name_and_value(self) -> None:
+        class Level(enum.Enum):
+            LOW = "low"
+            HIGH = "high"
+
+        cfg = OmegaConf.structured(make_dataclass("Leveled", [("level", Level, Level.LOW)]))
+        for value in ("HIGH", "Level.HIGH", "high", Level.HIGH):
+            cfg.level = Level.LOW
+            cfg.level = value
+            assert cfg.level is Level.HIGH
+        cfg = OmegaConf.structured(User)
+        cfg.color = 2
+        assert cfg.color is Color.GREEN
+        with pytest.raises(rust_omegaconf.ValidationError):
+            cfg.color = "2"
 
     def test_instance_accepts_only_its_fields(self) -> None:
         cfg = OmegaConf.structured(User)
