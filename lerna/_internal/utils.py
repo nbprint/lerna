@@ -412,6 +412,7 @@ def _run_hydra(
     from lerna.core.global_hydra import GlobalHydra
     from lerna.core.override_parser.overrides_parser import OverridesParser
 
+    from .config_loader_impl import ConfigLoaderImpl
     from .hydra import Hydra
 
     if args.config_name is not None:
@@ -469,7 +470,13 @@ def _run_hydra(
         overrides = args.overrides
 
         if args.run or args.multirun:
-            parsed_overrides = run_and_report(lambda: OverridesParser.create().parse_overrides(overrides))
+            parsed_overrides = run_and_report(
+                lambda: (
+                    hydra.config_loader.parse_overrides(config_name, overrides)
+                    if isinstance(hydra.config_loader, ConfigLoaderImpl)
+                    else OverridesParser.create().parse_overrides(overrides)
+                )
+            )
             run_mode = run_and_report(
                 lambda: hydra.get_mode(
                     config_name=config_name,
@@ -676,6 +683,7 @@ def get_args_parser() -> argparse.ArgumentParser:
 
     info_choices = [
         "all",
+        "aliases",
         "config",
         "defaults",
         "defaults-tree",
