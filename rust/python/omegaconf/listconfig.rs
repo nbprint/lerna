@@ -6,9 +6,11 @@ use pyo3::prelude::*;
 use pyo3::types::{PyIterator, PyList};
 
 use lerna::config::ConfigValue;
-use lerna::omegaconf::{Config, NodeId};
+use lerna::omegaconf::{Config, Input, NodeId, TypeSpec};
 
-use super::{equals, read, resolved_to_py, to_py_err, to_value, write, PyContainer, PyTree};
+use super::{
+    equals, read, resolved_to_py, schema::to_input, to_py_err, write, PyContainer, PyTree,
+};
 
 /// Python-facing ListConfig class
 #[pyclass(name = "ListConfig", extends = PyContainer, frozen)]
@@ -51,16 +53,16 @@ impl PyListConfig {
         content: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<PyClassInitializer<Self>> {
         let value = match content {
-            Some(content) => to_value(content)?,
-            None => ConfigValue::List(Vec::new()),
+            Some(content) => to_input(content)?,
+            None => Input::Value(ConfigValue::List(Vec::new())),
         };
-        if !matches!(value, ConfigValue::List(_)) {
+        let cfg = Config::from_input(&TypeSpec::any(), &value).map_err(to_py_err)?;
+        let id = cfg.root();
+        if !cfg.is_list(id) {
             return Err(super::ValidationError::new_err(
                 "ListConfig content must be a list or a tuple",
             ));
         }
-        let cfg = Config::new(value).map_err(to_py_err)?;
-        let id = cfg.root();
         let tree = Py::new(py, PyTree { cfg })?;
         Ok(PyClassInitializer::from(PyContainer {}).add_subclass(Self { tree, id }))
     }
@@ -75,8 +77,10 @@ impl PyListConfig {
 
     fn __setitem__(&self, py: Python<'_>, index: isize, value: &Bound<'_, PyAny>) -> PyResult<()> {
         let position = self.position(py, index)?;
-        let value = to_value(value)?;
-        write(py, &self.tree, |cfg| cfg.set(self.id, &position, &value))
+        let value = to_input(value)?;
+        write(py, &self.tree, |cfg| {
+            cfg.set_input(self.id, &position, &value)
+        })
     }
 
     fn __delitem__(&self, py: Python<'_>, index: isize) -> PyResult<()> {
@@ -94,13 +98,15 @@ impl PyListConfig {
     }
 
     fn append(&self, py: Python<'_>, value: &Bound<'_, PyAny>) -> PyResult<()> {
-        let value = to_value(value)?;
-        write(py, &self.tree, |cfg| cfg.append(self.id, &value))
+        let value = to_input(value)?;
+        write(py, &self.tree, |cfg| {
+            cfg.insert_input(self.id, cfg.len(self.id), &value)
+        })
     }
 
     /// Insert before `index`, as `list.insert` does.
     fn insert(&self, py: Python<'_>, index: isize, value: &Bound<'_, PyAny>) -> PyResult<()> {
-        let value = to_value(value)?;
+        let value = to_input(value)?;
         write(py, &self.tree, |cfg| {
             let len = cfg.len(self.id) as isize;
             let position = if index < 0 {
@@ -108,7 +114,7 @@ impl PyListConfig {
             } else {
                 index
             };
-            cfg.insert(self.id, position as usize, &value)
+            cfg.insert_input(self.id, position as usize, &value)
         })
     }
 

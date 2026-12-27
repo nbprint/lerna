@@ -6,17 +6,18 @@ use std::path::PathBuf;
 
 use pyo3::exceptions::{PyIOError, PyNotImplementedError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyString, PyTuple};
+use pyo3::types::{PyDict, PyList, PyString, PyTuple, PyType};
 
 use lerna::config::{ConfigDict, ConfigValue};
 use lerna::omegaconf::{
     clear_resolver, clear_resolvers, has_resolver, register_resolver, Config, ErrorKind,
-    ListMergeMode, OmegaConfError, Resolved,
+    ListMergeMode, NodeId, ObjectType, OmegaConfError, Resolved, TypeSpec,
 };
 
+use super::schema::{self, to_input};
 use super::{
-    key_of, new_config, read, resolved_to_py, to_py_err, to_value, view_of, write, PyDictConfig,
-    PyListConfig,
+    key_of, leaf_to_py, new_config, node_view, read, resolved_to_py, to_py_err, to_value, view_of,
+    write, MissingMandatoryValue, PyDictConfig, PyListConfig, PyTree,
 };
 use crate::config::config_value_to_py;
 
@@ -103,7 +104,94 @@ fn to_config(obj: &Bound<'_, PyAny>) -> PyResult<Config> {
             return Ok(cfg);
         }
     }
-    Config::new(to_value(obj)?).map_err(to_py_err)
+    Config::from_input(&TypeSpec::any(), &to_input(obj)?).map_err(to_py_err)
+}
+
+/// How `to_container` returns the instances of structured configs.
+#[derive(Clone, Copy, PartialEq)]
+enum StructMode {
+    Dict,
+    DictConfig,
+    Instantiate,
+}
+
+struct Plain {
+    resolve: bool,
+    throw_on_missing: bool,
+    enum_to_str: bool,
+    structs: StructMode,
+}
+
+/// Convert a node and everything below it to plain Python objects.
+fn node_to_py(
+    py: Python<'_>,
+    tree: &Py<PyTree>,
+    cfg: &Config,
+    id: NodeId,
+    mode: &Plain,
+) -> PyResult<Py<PyAny>> {
+    let as_written =
+        |id| config_value_to_py(py, &cfg.to_container(id, false, false).map_err(to_py_err)?);
+    if cfg.is_interpolation(id) {
+        if !mode.resolve {
+            return as_written(id);
+        }
+        return match cfg.deref(id).map_err(to_py_err)? {
+            Resolved::Node(target) => node_to_py(py, tree, cfg, target, mode),
+            Resolved::Value(value) => config_value_to_py(py, &value),
+        };
+    }
+    if cfg.is_missing(id) && mode.throw_on_missing {
+        return Err(MissingMandatoryValue::new_err(format!(
+            "Missing mandatory value: {}",
+            cfg.full_key(id)
+        )));
+    }
+    if cfg.is_none(id) || cfg.is_missing(id) {
+        return as_written(id);
+    }
+    let instance = match cfg.object_type(id) {
+        Some(ObjectType::Struct(reference)) => Some(reference),
+        _ => None,
+    };
+    if cfg.is_dict(id) {
+        if instance.is_some() && mode.structs == StructMode::DictConfig {
+            return node_view(py, tree.clone_ref(py), cfg, id);
+        }
+        let dict = PyDict::new(py);
+        for name in cfg.keys(id) {
+            let Some(child) = cfg.child(id, &name) else {
+                continue;
+            };
+            let value = node_to_py(py, tree, cfg, child, mode)?;
+            match cfg.typed_key(child) {
+                Some(typed) => dict.set_item(config_value_to_py(py, typed)?, value)?,
+                None => dict.set_item(&name, value)?,
+            }
+        }
+        if let (Some(reference), StructMode::Instantiate) = (instance, mode.structs) {
+            if let Some(cls) = schema::struct_class(py, reference) {
+                return Ok(schema::helper(py)?
+                    .call_method1("instantiate", (cls, dict))?
+                    .unbind());
+            }
+        }
+        return Ok(dict.into_any().unbind());
+    }
+    if cfg.is_list(id) {
+        let list = PyList::empty(py);
+        for name in cfg.keys(id) {
+            if let Some(child) = cfg.child(id, &name) {
+                list.append(node_to_py(py, tree, cfg, child, mode)?)?;
+            }
+        }
+        return Ok(list.into_any().unbind());
+    }
+    if mode.enum_to_str && matches!(cfg.object_type(id), Some(ObjectType::Enum(_))) {
+        as_written(id)
+    } else {
+        leaf_to_py(py, cfg, id)
+    }
 }
 
 /// Python-facing OmegaConf class with static methods
@@ -126,10 +214,82 @@ impl PyOmegaConf {
             None => Config::new(ConfigValue::Dict(ConfigDict::new())),
             Some(obj) => match obj.cast::<PyString>() {
                 Ok(yaml) => Config::from_yaml(&yaml.to_string()),
-                Err(_) => Config::new(to_value(obj)?),
+                Err(_) => Config::from_input(&TypeSpec::any(), &to_input(obj)?),
             },
         };
         new_config(py, cfg.map_err(to_py_err)?)
+    }
+
+    /// Create a config from a dataclass or attrs class, or an instance of one.
+    #[staticmethod]
+    fn structured(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        Self::create(py, Some(obj))
+    }
+
+    /// The type of a config, or of the item under `key`: the class of a structured
+    /// config, `dict`, `list`, or the type of a value.
+    #[staticmethod]
+    #[pyo3(signature = (obj, key=None))]
+    fn get_type(
+        py: Python<'_>,
+        obj: &Bound<'_, PyAny>,
+        key: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Py<PyAny>> {
+        let Ok((tree, id)) = view_of(obj) else {
+            return Ok(if obj.is_none() {
+                py.None()
+            } else if obj.is_instance_of::<PyType>() && schema::is_structured(obj)? {
+                obj.clone().unbind()
+            } else if obj.is_instance_of::<PyDict>() {
+                py.get_type::<PyDict>().into_any().unbind()
+            } else if obj.is_instance_of::<PyList>() || obj.is_instance_of::<PyTuple>() {
+                py.get_type::<PyList>().into_any().unbind()
+            } else {
+                obj.get_type().into_any().unbind()
+            });
+        };
+        let name = key.map(|key| item_name(obj, key)).transpose()?;
+        read(py, &tree, |cfg| {
+            let node = match &name {
+                Some(name) => cfg.child(id, name),
+                None => Some(id),
+            };
+            let Some(node) = node else {
+                return Ok(py.None());
+            };
+            if cfg.is_dict(node) {
+                if cfg.is_none(node) || cfg.is_missing(node) {
+                    return Ok(py.None());
+                }
+                let cls = match cfg.object_type(node) {
+                    Some(ObjectType::Struct(reference)) => schema::struct_class(py, reference),
+                    _ => None,
+                };
+                Ok(cls.unwrap_or_else(|| py.get_type::<PyDict>().into_any().unbind()))
+            } else if cfg.is_list(node) {
+                Ok(py.get_type::<PyList>().into_any().unbind())
+            } else {
+                Ok(leaf_to_py(py, cfg, node)?
+                    .bind(py)
+                    .get_type()
+                    .into_any()
+                    .unbind())
+            }
+        })
+    }
+
+    /// Convert a config to plain objects, creating an instance of its class for
+    /// each structured config.
+    #[staticmethod]
+    fn to_object(py: Python<'_>, cfg: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+        let (tree, id) = view_of(cfg)?;
+        let mode = Plain {
+            resolve: true,
+            throw_on_missing: true,
+            enum_to_str: false,
+            structs: StructMode::Instantiate,
+        };
+        read(py, &tree, |cfg| node_to_py(py, &tree, cfg, id, &mode))
     }
 
     /// Create a config from a YAML string.
@@ -240,19 +400,36 @@ impl PyOmegaConf {
 
     /// Convert a config to plain dicts and lists.
     #[staticmethod]
-    #[pyo3(signature = (cfg, *, resolve=false, throw_on_missing=false))]
+    #[pyo3(signature = (cfg, *, resolve=false, throw_on_missing=false, enum_to_str=false, structured_config_mode=None))]
     fn to_container(
         py: Python<'_>,
         cfg: &Bound<'_, PyAny>,
         resolve: bool,
         throw_on_missing: bool,
+        enum_to_str: bool,
+        structured_config_mode: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Py<PyAny>> {
         let (tree, id) = view_of(cfg)?;
-        let value = read(py, &tree, |cfg| {
-            cfg.to_container(id, resolve, throw_on_missing)
-                .map_err(to_py_err)
-        })?;
-        config_value_to_py(py, &value)
+        let structs = match structured_config_mode {
+            None => StructMode::Dict,
+            Some(mode) => match mode.getattr("name")?.extract::<String>()?.as_str() {
+                "DICT" => StructMode::Dict,
+                "DICT_CONFIG" => StructMode::DictConfig,
+                "INSTANTIATE" => StructMode::Instantiate,
+                other => {
+                    return Err(PyValueError::new_err(format!(
+                        "Unknown structured_config_mode: {other}"
+                    )));
+                }
+            },
+        };
+        let mode = Plain {
+            resolve,
+            throw_on_missing,
+            enum_to_str,
+            structs,
+        };
+        read(py, &tree, |cfg| node_to_py(py, &tree, cfg, id, &mode))
     }
 
     /// Dump a config as YAML.
@@ -337,11 +514,11 @@ impl PyOmegaConf {
     ) -> PyResult<()> {
         let (tree, id) = view_of(cfg)?;
         let value = match value {
-            Some(value) => to_value(value)?,
-            None => ConfigValue::Null,
+            Some(value) => to_input(value)?,
+            None => ConfigValue::Null.into(),
         };
         write(py, &tree, |cfg| {
-            cfg.update(id, key, &value, merge, force_add)
+            cfg.update_input(id, key, &value, merge, force_add)
         })
     }
 

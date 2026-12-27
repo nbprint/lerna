@@ -6,10 +6,10 @@ use pyo3::prelude::*;
 use pyo3::types::{PyIterator, PyList};
 
 use lerna::config::{ConfigDict, ConfigValue};
-use lerna::omegaconf::{Config, ErrorKind, NodeId};
+use lerna::omegaconf::{Config, ErrorKind, Input, NodeId, TypeSpec};
 
 use super::{
-    equals, key_of, read, resolved_to_py, to_py_err, to_value, write, PyContainer, PyTree,
+    equals, key_of, read, resolved_to_py, schema::to_input, to_py_err, write, PyContainer, PyTree,
 };
 
 /// Python-facing DictConfig class
@@ -33,11 +33,11 @@ impl PyDictConfig {
         key: &Bound<'_, PyAny>,
         value: &Bound<'_, PyAny>,
     ) -> PyResult<()> {
-        let value = to_value(value)?;
+        let value = to_input(value)?;
         let (name, typed) = key_of(key)?;
         write(py, &self.tree, |cfg| match typed {
-            Some(typed) => cfg.set_typed_key(self.id, typed, &value),
-            None => cfg.set(self.id, &name, &value),
+            Some(typed) => cfg.set_typed_key_input(self.id, typed, &value),
+            None => cfg.set_input(self.id, &name, &value),
         })
     }
 
@@ -67,16 +67,16 @@ impl PyDictConfig {
         content: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<PyClassInitializer<Self>> {
         let value = match content {
-            Some(content) => to_value(content)?,
-            None => ConfigValue::Dict(ConfigDict::new()),
+            Some(content) => to_input(content)?,
+            None => Input::Value(ConfigValue::Dict(ConfigDict::new())),
         };
-        if !matches!(value, ConfigValue::Dict(_)) {
+        let cfg = Config::from_input(&TypeSpec::any(), &value).map_err(to_py_err)?;
+        let id = cfg.root();
+        if !cfg.is_dict(id) {
             return Err(super::ValidationError::new_err(
                 "DictConfig content must be a dict",
             ));
         }
-        let cfg = Config::new(value).map_err(to_py_err)?;
-        let id = cfg.root();
         let tree = Py::new(py, PyTree { cfg })?;
         Ok(PyClassInitializer::from(PyContainer {}).add_subclass(Self { tree, id }))
     }
@@ -110,7 +110,17 @@ impl PyDictConfig {
         name: &Bound<'_, PyAny>,
         value: &Bound<'_, PyAny>,
     ) -> PyResult<()> {
-        self.set_item(py, name, value)
+        self.set_item(py, name, value).map_err(|error| {
+            if error.is_instance_of::<PyKeyError>(py) {
+                let message = error.value(py).getattr("args").and_then(|args| args.get_item(0));
+                match message {
+                    Ok(message) => PyAttributeError::new_err(message.to_string()),
+                    Err(_) => error,
+                }
+            } else {
+                error
+            }
+        })
     }
 
     fn __delitem__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<()> {

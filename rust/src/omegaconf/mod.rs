@@ -17,6 +17,7 @@ pub mod grammar;
 mod interpolation;
 pub mod merge;
 pub mod resolvers;
+pub mod schema;
 mod text;
 pub mod yaml;
 
@@ -26,6 +27,10 @@ pub use flags::Flags;
 pub use merge::ListMergeMode;
 pub use resolvers::{
     clear_resolver, clear_resolvers, has_resolver, register_resolver, ResolverContext,
+};
+pub use schema::{
+    define_struct, register_enum, register_struct, reserve_struct, EnumDef, EnumRef, Input,
+    ObjectType, StructDef, StructRef,
 };
 
 /// The MISSING value marker

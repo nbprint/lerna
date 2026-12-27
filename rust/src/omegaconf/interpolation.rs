@@ -87,7 +87,10 @@ impl Config {
             }
         })?;
         // A typed value node validates what its interpolation resolves to.
-        if matches!(node.spec.ty, Type::Any | Type::Dict(_) | Type::List(_)) {
+        if matches!(
+            node.spec.ty,
+            Type::Any | Type::Dict(_) | Type::List(_) | Type::Struct(_)
+        ) {
             return Ok(resolved);
         }
         let value = self.plain(&resolved)?;
