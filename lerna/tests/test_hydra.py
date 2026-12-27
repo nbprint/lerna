@@ -839,7 +839,7 @@ for details.
                 --config-name,-cn : Overrides the config_name specified in hydra.main()
                 --config-dir,-cd : Adds an additional config dir to the config search path
                 --experimental-rerun : Rerun a job from a previous config pickle
-                --info,-i : Print Hydra information [all|config|defaults|defaults-tree|plugins|searchpath]
+                --info,-i : Print Hydra information [all|aliases|config|defaults|defaults-tree|plugins|searchpath]
                 Overrides : Any key=value arguments to override config values (use dots for.nested=overrides)
                 """
             ),
@@ -897,7 +897,7 @@ for details.
                 --config-name,-cn : Overrides the config_name specified in hydra.main()
                 --config-dir,-cd : Adds an additional config dir to the config search path
                 --experimental-rerun : Rerun a job from a previous config pickle
-                --info,-i : Print Hydra information [all|config|defaults|defaults-tree|plugins|searchpath]
+                --info,-i : Print Hydra information [all|aliases|config|defaults|defaults-tree|plugins|searchpath]
                 Overrides : Any key=value arguments to override config values (use dots for.nested=overrides)
                 """
             ),
@@ -911,6 +911,56 @@ def test_help(tmpdir: Path, script: str, flags: list[str], overrides: list[str],
     cmd.extend(flags)
     result, _err = run_python_script(cmd)
     assert_text_same(result, expected.format(script=script))
+
+
+def test_help_with_missing_default() -> None:
+    out, err = run_python_script(
+        [
+            "lerna/tests/test_apps/app_with_cfg_groups/my_app.py",
+            "--config-name=missing_default",
+            "--help",
+            "hydra.verbose=true",
+        ]
+    )
+    assert "optimizer: adam, nesterov" in out
+    assert "== Config ==\nOverride anything in the config (foo.bar=value)\n\n{}" in out
+    assert err == ""
+
+
+def test_help_rejects_sweep_override() -> None:
+    err = run_with_error(
+        [
+            "lerna/tests/test_apps/app_with_cfg_groups/my_app.py",
+            "--help",
+            "optimizer=adam,nesterov",
+        ]
+    )
+    assert "Ambiguous value for argument 'optimizer=adam,nesterov'" in err
+
+
+def test_help_preserves_custom_config_loader_signature(
+    hydra_restore_singletons: Any,
+) -> None:
+    def legacy_load_configuration(
+        config_name: str | None,
+        overrides: list[str],
+        run_mode: RunMode,
+        from_shell: bool = True,
+        validate_sweep_overrides: bool = True,
+    ) -> DictConfig:
+        return OmegaConf.create({"value": 1})
+
+    loader = Mock(spec=ConfigLoader)
+    loader.load_configuration.side_effect = legacy_load_configuration
+    hydra = Hydra(task_name="test", config_loader=cast(ConfigLoader, loader))
+    cfg = hydra.compose_config(
+        config_name=None,
+        overrides=[],
+        run_mode=RunMode.RUN,
+        skip_missing_defaults=True,
+        run_callback=False,
+    )
+    assert cfg.value == 1
 
 
 @mark.parametrize("parsed_overrides", [None, []])

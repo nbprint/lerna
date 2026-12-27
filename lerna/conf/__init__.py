@@ -102,7 +102,7 @@ class RuntimeConf:
     output_dir: str = MISSING
 
     # Composition choices dictionary
-    # Ideally, the value type would be Union[str, List[str], None]
+    # Ideally, the value type would be str | list[str] | None
     choices: dict[str, Any] = field(default_factory=dict)
 
 
@@ -154,6 +154,9 @@ class HydraConf:
     # and extra context when looking at past runs.
     # Setting to None will prevent the creation of the output subdir.
     output_subdir: str | None = ".hydra"
+
+    # Override alias definitions from the primary config
+    aliases: dict[str, str] = field(default_factory=dict)
 
     # Those lists will contain runtime overrides
     overrides: OverridesConf = field(default_factory=OverridesConf)
