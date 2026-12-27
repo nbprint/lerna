@@ -25,6 +25,17 @@ impl Flags {
         self.flags.get(name).copied()
     }
 
+    /// The flags that are set, sorted by name
+    pub fn entries(&self) -> Vec<(String, bool)> {
+        let mut entries: Vec<_> = self
+            .flags
+            .iter()
+            .map(|(name, value)| (name.clone(), *value))
+            .collect();
+        entries.sort();
+        entries
+    }
+
     /// Set a flag value
     pub fn set(&mut self, name: &str, value: Option<bool>) {
         if let Some(v) = value {

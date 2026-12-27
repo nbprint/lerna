@@ -11,6 +11,7 @@
 //! Plain values go in and out as [`crate::config::ConfigValue`].
 
 pub mod config;
+mod copy;
 pub mod errors;
 pub mod flags;
 pub mod grammar;

@@ -337,7 +337,8 @@ impl Config {
         key: &'k str,
     ) -> Result<(NodeId, &'k str)> {
         let Some(mut rest) = key.strip_prefix('.') else {
-            return Ok((self.root, key));
+            // A node outside the tree of the root resolves from its own topmost ancestor.
+            return Ok((start.map_or(self.root, |start| self.root_of(start)), key));
         };
         let unresolved = || err(ErrorKind::ConfigKey, format!("Error resolving key '{key}'"));
         let mut root = start.ok_or_else(unresolved)?;

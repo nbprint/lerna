@@ -7,6 +7,8 @@
 mod context;
 mod dictconfig;
 mod listconfig;
+mod copy;
+mod node;
 mod omegaconf;
 mod schema;
 
@@ -96,6 +98,30 @@ pub(crate) fn to_py_err(error: OmegaConfError) -> PyErr {
 #[pyclass(name = "_ConfigTree")]
 pub struct PyTree {
     pub cfg: Config,
+    /// Set once the nodes of this tree have moved into another tree: that tree, and
+    /// the offset that was added to the ids.
+    moved: Option<(Py<PyTree>, usize)>,
+}
+
+impl PyTree {
+    pub(crate) fn new(cfg: Config) -> Self {
+        Self { cfg, moved: None }
+    }
+}
+
+/// The tree that holds a node now, and its id there. A tree gives its nodes to
+/// another tree when one of them gets a parent in that tree.
+pub(crate) fn locate(py: Python<'_>, tree: &Py<PyTree>, id: NodeId) -> PyResult<(Py<PyTree>, NodeId)> {
+    let mut tree = tree.clone_ref(py);
+    let mut id = id;
+    loop {
+        let next = match &tree.bind(py).try_borrow()?.moved {
+            Some((to, offset)) => (to.clone_ref(py), id.offset(*offset)),
+            None => break,
+        };
+        (tree, id) = next;
+    }
+    Ok((tree, id))
 }
 
 /// Base class of DictConfig and ListConfig, for `isinstance(obj, Container)`.
@@ -114,11 +140,9 @@ impl PyContainer {
 pub(crate) fn view_of(obj: &Bound<'_, PyAny>) -> PyResult<(Py<PyTree>, NodeId)> {
     let py = obj.py();
     if let Ok(dict) = obj.cast::<PyDictConfig>() {
-        let dict = dict.get();
-        Ok((dict.tree.clone_ref(py), dict.id))
+        dict.get().at(py)
     } else if let Ok(list) = obj.cast::<PyListConfig>() {
-        let list = list.get();
-        Ok((list.tree.clone_ref(py), list.id))
+        list.get().at(py)
     } else {
         Err(PyTypeError::new_err(format!(
             "Expected a DictConfig or a ListConfig, got {}",
@@ -164,7 +188,7 @@ pub(crate) fn node_view(
 /// A DictConfig or ListConfig for a new config.
 pub(crate) fn new_config(py: Python<'_>, cfg: Config) -> PyResult<Py<PyAny>> {
     let root = cfg.root();
-    let tree = Py::new(py, PyTree { cfg })?;
+    let tree = Py::new(py, PyTree::new(cfg))?;
     read(py, &tree.clone_ref(py), |cfg| {
         node_view(py, tree, cfg, root)
     })
@@ -293,8 +317,8 @@ pub(crate) fn to_value(obj: &Bound<'_, PyAny>) -> PyResult<ConfigValue> {
     }
 }
 
-/// Whether a node holds the same values as a Python object. Interpolations are
-/// compared as written.
+/// Whether a config equals a dict, a list or another config. Interpolations are
+/// compared by what they resolve to, or as written when one does not resolve.
 pub(crate) fn equals(
     py: Python<'_>,
     tree: &Py<PyTree>,
@@ -306,9 +330,16 @@ pub(crate) fn equals(
     else {
         return Ok(false);
     };
-    let other = other.to_container(other.root(), false, false);
     read(py, tree, |cfg| {
-        Ok(cfg.to_container(id, false, false).map_err(to_py_err)? == other.map_err(to_py_err)?)
+        let written = |cfg: &Config, id| cfg.to_container(id, false, false).map_err(to_py_err);
+        let resolved = (
+            cfg.to_container(id, true, false),
+            other.to_container(other.root(), true, false),
+        );
+        Ok(match resolved {
+            (Ok(own), Ok(other)) => own == other,
+            _ => written(cfg, id)? == written(&other, other.root())?,
+        })
     })
 }
 
@@ -338,6 +369,7 @@ fn add_all(m: &Bound<PyModule>) -> PyResult<()> {
     m.add_class::<PyDictConfig>()?;
     m.add_class::<PyListConfig>()?;
     m.add_class::<PyOmegaConf>()?;
+    m.add_class::<node::PyValueNode>()?;
     m.add_class::<PyFlagOverride>()?;
     m.add_function(wrap_pyfunction!(open_dict, m)?)?;
     m.add_function(wrap_pyfunction!(read_write, m)?)?;

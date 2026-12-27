@@ -20,6 +20,13 @@ use crate::config::{ConfigDict, ConfigValue};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct NodeId(pub(crate) usize);
 
+impl NodeId {
+    /// The id of this node after [`Config::absorb`] moved it by `offset`.
+    pub fn offset(self, offset: usize) -> NodeId {
+        NodeId(self.0 + offset)
+    }
+}
+
 /// The type a node accepts.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Type {
@@ -98,6 +105,8 @@ pub(crate) struct Node {
     pub(crate) parent: Option<NodeId>,
     /// The original key of a dict entry whose key is not a string.
     pub(crate) typed_key: Option<ConfigValue>,
+    /// The key of a node that its parent does not list.
+    pub(crate) detached_key: Option<ConfigValue>,
     pub(crate) spec: TypeSpec,
     pub(crate) flags: Flags,
     pub(crate) content: Content,
@@ -273,6 +282,7 @@ impl Config {
         self.nodes.push(Node {
             parent: None,
             typed_key: None,
+            detached_key: None,
             spec,
             flags: Flags::new(),
             content: Content::None,
@@ -514,6 +524,11 @@ impl Config {
         self.node(id).object
     }
 
+    /// Change what a dict node is an instance of, without changing its items.
+    pub fn set_object_type(&mut self, id: NodeId, object: Option<ObjectType>) {
+        self.nodes[id.0].object = object;
+    }
+
     /// The declared type of a node.
     pub fn spec(&self, id: NodeId) -> &TypeSpec {
         &self.node(id).spec
@@ -672,18 +687,11 @@ impl Config {
         let mut segments = Vec::new();
         let mut current = id;
         while let Some(parent) = self.node(current).parent {
-            match &self.node(parent).content {
-                Content::Dict(map) => {
-                    if let Some((key, _)) = map.iter().find(|(_, child)| **child == current) {
-                        segments.push((key.clone(), false));
-                    }
-                }
-                Content::List(items) => {
-                    if let Some(index) = items.iter().position(|child| *child == current) {
-                        segments.push((index.to_string(), true));
-                    }
-                }
-                _ => {}
+            let is_index = matches!(self.node(parent).content, Content::List(_));
+            match self.key_of(current) {
+                Some(ConfigValue::String(key)) => segments.push((key, is_index)),
+                Some(key) => segments.push((key.to_string(), is_index)),
+                None => {}
             }
             current = parent;
         }
