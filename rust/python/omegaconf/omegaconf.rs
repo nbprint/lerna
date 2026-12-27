@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use pyo3::exceptions::{PyIOError, PyNotImplementedError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList, PyString, PyTuple, PyType};
+use pyo3::types::{PyDict, PyList, PySet, PyString, PyTuple, PyType};
 
 use lerna::config::{ConfigDict, ConfigValue};
 use lerna::omegaconf::{
@@ -95,7 +95,7 @@ impl PyConfigValue {
 }
 
 /// A standalone config for an argument of `OmegaConf.merge`.
-fn to_config(obj: &Bound<'_, PyAny>) -> PyResult<Config> {
+pub(crate) fn to_config(obj: &Bound<'_, PyAny>) -> PyResult<Config> {
     if let Ok((tree, id)) = view_of(obj) {
         let whole = read(obj.py(), &tree, |cfg| {
             Ok((cfg.root() == id).then(|| cfg.clone()))
@@ -195,7 +195,7 @@ fn node_to_py(
 }
 
 /// Python-facing OmegaConf class with static methods
-#[pyclass(name = "OmegaConf")]
+#[pyclass(name = "OmegaConf", module = "lerna.lerna")]
 pub struct PyOmegaConf;
 
 /// The path of a file given as a `str` or a `pathlib.Path`.
@@ -207,9 +207,17 @@ fn file_path(file: &Bound<'_, PyAny>) -> PyResult<PathBuf> {
 #[pymethods]
 impl PyOmegaConf {
     /// Create a config from a dict, a list, a YAML string or another config.
+    ///
+    /// `flags` are set on the new config. `parent` is the config it resolves
+    /// interpolations and inherits flags through, without becoming an item of it.
     #[staticmethod]
-    #[pyo3(signature = (obj=None))]
-    fn create(py: Python<'_>, obj: Option<&Bound<'_, PyAny>>) -> PyResult<Py<PyAny>> {
+    #[pyo3(signature = (obj=None, parent=None, flags=None))]
+    pub(crate) fn create(
+        py: Python<'_>,
+        obj: Option<&Bound<'_, PyAny>>,
+        parent: Option<&Bound<'_, PyAny>>,
+        flags: Option<HashMap<String, bool>>,
+    ) -> PyResult<Py<PyAny>> {
         let cfg = match obj {
             None => Config::new(ConfigValue::Dict(ConfigDict::new())),
             Some(obj) => match obj.cast::<PyString>() {
@@ -217,13 +225,122 @@ impl PyOmegaConf {
                 Err(_) => Config::from_input(&TypeSpec::any(), &to_input(obj)?),
             },
         };
-        new_config(py, cfg.map_err(to_py_err)?)
+        let mut cfg = cfg.map_err(to_py_err)?;
+        for (name, value) in flags.into_iter().flatten() {
+            cfg.set_flag(cfg.root(), &name, Some(value));
+        }
+        let created = new_config(py, cfg)?;
+        if let Some(parent) = parent.filter(|parent| !parent.is_none()) {
+            let (tree, id) = view_of(created.bind(py))?;
+            super::node::set_parent(py, &tree, id, Some(parent))?;
+        }
+        Ok(created)
     }
 
     /// Create a config from a dataclass or attrs class, or an instance of one.
     #[staticmethod]
-    fn structured(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
-        Self::create(py, Some(obj))
+    #[pyo3(signature = (obj, parent=None, flags=None))]
+    fn structured(
+        py: Python<'_>,
+        obj: &Bound<'_, PyAny>,
+        parent: Option<&Bound<'_, PyAny>>,
+        flags: Option<HashMap<String, bool>>,
+    ) -> PyResult<Py<PyAny>> {
+        Self::create(py, Some(obj), parent, flags)
+    }
+
+    /// Create a config from a list of `key=value` strings, where a key is a path
+    /// such as `a.b` and a value is read as YAML.
+    #[staticmethod]
+    fn from_dotlist(py: Python<'_>, dotlist: Vec<String>) -> PyResult<Py<PyAny>> {
+        let mut cfg = Config::new(ConfigValue::Dict(ConfigDict::new())).map_err(to_py_err)?;
+        for arg in dotlist {
+            let (key, value) = match arg.split_once('=') {
+                Some((key, value)) => (
+                    key,
+                    lerna::omegaconf::yaml::load(value)
+                        .map_err(to_py_err)?
+                        .unwrap_or(ConfigValue::Null),
+                ),
+                None => (arg.as_str(), ConfigValue::Null),
+            };
+            cfg.update(cfg.root(), key, &value, true, true)
+                .map_err(to_py_err)?;
+        }
+        new_config(py, cfg)
+    }
+
+    /// A new dict config holding copies of the items of `conf` under `keys`.
+    #[staticmethod]
+    fn masked_copy(
+        py: Python<'_>,
+        conf: &Bound<'_, PyAny>,
+        keys: &Bound<'_, PyAny>,
+    ) -> PyResult<Py<PyAny>> {
+        if !conf.is_instance_of::<PyDictConfig>() {
+            return Err(PyValueError::new_err(
+                "masked_copy is only supported for DictConfig",
+            ));
+        }
+        let keys: Vec<String> = match keys.cast::<PyString>() {
+            Ok(key) => vec![key.to_string()],
+            Err(_) => keys
+                .try_iter()?
+                .map(|key| Ok(key_of(&key?)?.0))
+                .collect::<PyResult<_>>()?,
+        };
+        let (tree, id) = view_of(conf)?;
+        new_config(py, read(py, &tree, |cfg| Ok(cfg.masked_copy(id, &keys)))?)
+    }
+
+    /// The full keys of the missing values of a config.
+    #[staticmethod]
+    fn missing_keys(py: Python<'_>, cfg: &Bound<'_, PyAny>) -> PyResult<Py<PySet>> {
+        let keys = match view_of(cfg) {
+            Ok((tree, id)) => read(py, &tree, |cfg| Ok(cfg.missing_keys(id)))?,
+            Err(_) => {
+                let cfg = to_config(cfg)?;
+                cfg.missing_keys(cfg.root())
+            }
+        };
+        Ok(PySet::new(py, keys)?.unbind())
+    }
+
+    /// Make `to_config` use the cached resolver results of `from_config`.
+    #[staticmethod]
+    fn copy_cache(
+        py: Python<'_>,
+        from_config: &Bound<'_, PyAny>,
+        to_config: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
+        let (from, _) = view_of(from_config)?;
+        let (to, _) = view_of(to_config)?;
+        if from.is(&to) {
+            return Ok(());
+        }
+        let from = from.bind(py).try_borrow()?;
+        to.bind(py).try_borrow()?.cfg.copy_cache_from(&from.cfg);
+        Ok(())
+    }
+
+    /// Forget the cached resolver results of a config.
+    #[staticmethod]
+    fn clear_cache(py: Python<'_>, conf: &Bound<'_, PyAny>) -> PyResult<()> {
+        let (tree, _) = view_of(conf)?;
+        read(py, &tree, |cfg| {
+            cfg.clear_cache();
+            Ok(())
+        })
+    }
+
+    /// Rebuild a pickled config.
+    #[classmethod]
+    fn _from_state(
+        cls: &Bound<'_, PyType>,
+        state: &Bound<'_, PyAny>,
+        path: &Bound<'_, PyAny>,
+    ) -> PyResult<Py<PyAny>> {
+        super::copy::from_state(cls.py(), state, path)
     }
 
     /// The type of a config, or of the item under `key`: the class of a structured

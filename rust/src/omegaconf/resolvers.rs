@@ -34,7 +34,7 @@ impl ResolverContext<'_> {
     /// Select a key path as an interpolation would: from the root, or relative to the
     /// parent with leading dots. `None` if the path does not exist.
     pub fn select(&self, key: &str, throw_on_missing: bool) -> Result<Option<Resolved>> {
-        let start = self.parent().unwrap_or(self.config.root());
+        let start = self.parent().unwrap_or(self.config.root_of(self.node));
         let mut memo = self.memo.borrow_mut();
         self.config
             .select_from(start, key, throw_on_missing, true, &mut **memo)

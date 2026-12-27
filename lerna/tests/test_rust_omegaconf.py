@@ -5,8 +5,11 @@ These tests verify that the Rust OmegaConf bindings work correctly.
 Tests are adapted from omry/omegaconf test suite.
 """
 
+import copy
 import enum
 import pathlib
+import pickle
+import sys
 import typing
 import warnings
 from dataclasses import dataclass, field, fields, is_dataclass, make_dataclass
@@ -804,6 +807,289 @@ class TestStructuredConfigs:
         cfg = OmegaConf.create(omegaconf.OmegaConf.structured(User(name="v")))
         assert OmegaConf.to_container(cfg) == {"name": "v", "age": 7, "color": Color.RED}
         assert OmegaConf.get_type(cfg) is dict
+
+
+NODE_CONFIG = {
+    "x": 7,
+    "a": {"b": "${x}", "m": "???", "n": None, "l": [3, 1, 2, {"k": "${x}"}], "rel": "${.b}"},
+    "u": User,
+    "t": Team,
+    "e": Color.GREEN,
+}
+
+
+def _node_cases() -> list:
+    def on(path: list, case: Any) -> Any:
+        def run(api: Any) -> Any:
+            cfg = api.OmegaConf.create(NODE_CONFIG)
+            node = cfg
+            for key in path:
+                node = node[key]
+            return case(api.OmegaConf, cfg, node)
+
+        return run
+
+    def reparented(api: Any) -> Any:
+        full = api.OmegaConf.create({"x": 1, "hydra": {"y": "${x}"}})
+        masked = api.OmegaConf.masked_copy(full, "hydra")
+        masked.hydra._set_parent(full)
+        full.x = 5
+        return (
+            masked.hydra.y,
+            list(masked.keys()),
+            masked.hydra._get_parent() == full,
+            masked.hydra._get_root() == full,
+            masked.hydra._get_full_key(None),
+        )
+
+    def detached(api: Any) -> Any:
+        full = api.OmegaConf.create({"x": 1, "sub": {"z": 2}})
+        node = api.OmegaConf.create({"v": "${x}", "w": "${sub.z}", "r": "${.v}"})
+        node._set_parent(full.sub)
+        node._set_key("extra")
+        return node.v, node.w, node.r, node._get_full_key(None), node._key(), "extra" in full.sub, api.OmegaConf.to_container(node, resolve=True)
+
+    def inherits_flags(api: Any) -> Any:
+        full = api.OmegaConf.create({"x": 1})
+        api.OmegaConf.set_readonly(full, True)
+        node = api.OmegaConf.create({"v": 1})
+        node._set_parent(full)
+        node.v = 2
+
+    def copied_child(api: Any) -> Any:
+        cfg = api.OmegaConf.create(NODE_CONFIG)
+        child = copy.deepcopy(cfg.a)
+        child.own = 1
+        cfg.x = 50
+        return child.b, child.rel, "own" in cfg.a, child._get_parent() == cfg, child._key()
+
+    def copied_root(api: Any) -> Any:
+        cfg = api.OmegaConf.create(NODE_CONFIG)
+        api.OmegaConf.set_readonly(cfg.a, True)
+        api.OmegaConf.set_struct(cfg, True)
+        other = copy.deepcopy(cfg)
+        other.x = 100
+        return cfg.x, other.x, api.OmegaConf.get_type(other.u), api.OmegaConf.is_readonly(other.a), api.OmegaConf.is_struct(other), other.e
+
+    def pickled(path: list) -> Any:
+        def run(api: Any) -> Any:
+            cfg = api.OmegaConf.create(NODE_CONFIG)
+            api.OmegaConf.set_readonly(cfg.u, True)
+            api.OmegaConf.set_struct(cfg.a, True)
+            node = cfg
+            for key in path:
+                node = node[key]
+            loaded = pickle.loads(pickle.dumps(node))
+            root = loaded._get_root()
+            flags = [
+                api.OmegaConf.is_readonly(root.u),
+                api.OmegaConf.is_readonly(root),
+                api.OmegaConf.is_struct(root.a),
+                api.OmegaConf.is_struct(root),
+            ]
+            return loaded == node, api.OmegaConf.get_type(root.u), root.u.color, root.e, flags, root.a.b, root.a.rel, loaded._get_full_key(None)
+
+        return run
+
+    cases = {
+        "leaf_value": on(["a"], lambda oc, cfg, node: node._get_node("b")._value()),
+        "leaf_state": on(
+            ["a"],
+            lambda oc, cfg, node: [
+                (node._get_node(k)._is_interpolation(), node._get_node(k)._is_missing(), node._get_node(k)._is_none()) for k in "bmn"
+            ],
+        ),
+        "absent": on(["a"], lambda oc, cfg, node: node._get_node("zz")),
+        "absent_in_class": on(["u"], lambda oc, cfg, node: node._get_node("zz")),
+        "absent_in_class_unchecked": on(["u"], lambda oc, cfg, node: node._get_node("zz", validate_access=False)),
+        "absent_in_struct": on(["a"], lambda oc, cfg, node: (oc.set_struct(cfg, True), node._get_node("zz"))),
+        "absent_required": on(["a"], lambda oc, cfg, node: node._get_node("zz", throw_on_missing_key=True)),
+        "missing_required": on(["a"], lambda oc, cfg, node: node._get_node("m", throw_on_missing_value=True)),
+        "container_node": on(["a"], lambda oc, cfg, node: node._get_node("l")),
+        "list_node": on(["a", "l"], lambda oc, cfg, node: (node._get_node(0)._value(), node._get_node(-1))),
+        "list_node_out_of_range": on(["a", "l"], lambda oc, cfg, node: node._get_node(9)),
+        "typed_leaf": on(
+            ["u"], lambda oc, cfg, node: (node._get_node("age")._value(), node._get_node("color")._value(), node._get_node("name")._is_missing())
+        ),
+        "get_child": on(["a"], lambda oc, cfg, node: (node._get_child("b")._value(), node._get_child("zz"))),
+        "key": on(["a", "l"], lambda oc, cfg, node: (cfg._key(), cfg.a._key(), node._key(), node[3]._key(), cfg.a._get_node("b")._key())),
+        "full_key": on(
+            ["a", "l"],
+            lambda oc, cfg, node: (
+                cfg._get_full_key(None),
+                node._get_full_key(None),
+                cfg.a._get_full_key("b"),
+                node._get_full_key(1),
+                node[3]._get_full_key("k"),
+            ),
+        ),
+        "parent": on(["a", "l"], lambda oc, cfg, node: (node._get_parent() == cfg.a, cfg._get_parent(), cfg.a._get_node("b")._get_parent() == cfg.a)),
+        "root": on(["a", "l"], lambda oc, cfg, node: (node[3]._get_root() == cfg, cfg.a._get_node("b")._get_root() == cfg)),
+        "raw_dict": on(["a"], lambda oc, cfg, node: (sorted(node._value()), node._value()["b"]._value(), node._value()["l"] == node.l)),
+        "metadata": on(
+            ["u"],
+            lambda oc, cfg, node: [(m.ref_type, m.object_type, m.optional, m.key) for m in (cfg.a._metadata, cfg.a.l._metadata, node._metadata)],
+        ),
+        "field_metadata": on(
+            ["t"],
+            lambda oc, cfg, node: [
+                (node._get_node(k)._metadata.ref_type, node._get_node(k)._metadata.optional) for k in ("owner", "backup", "tags", "home", "anything")
+            ],
+        ),
+        "is_typed": on(["u"], lambda oc, cfg, node: (node._is_typed(), cfg.a._is_typed())),
+        "flags": on(
+            ["a"],
+            lambda oc, cfg, node: (
+                node._set_flag("readonly", True) == node,
+                node.l._get_flag("readonly"),
+                node.l._get_node_flag("readonly"),
+                node._set_flag(["readonly", "struct"], [None, True]) == node,
+                node._get_flag("readonly"),
+                node.l._get_flag("struct"),
+            ),
+        ),
+        "reparented": reparented,
+        "detached": detached,
+        "inherits_flags": inherits_flags,
+        "pop": on(["a"], lambda oc, cfg, node: (node.pop("b"), node.pop("zz", 5), node.pop("m", "d"), sorted(node.keys()))),
+        "pop_missing": on(["a"], lambda oc, cfg, node: node.pop("m")),
+        "pop_absent": on(["a"], lambda oc, cfg, node: node.pop("zz")),
+        "pop_in_struct": on(["a"], lambda oc, cfg, node: (oc.set_struct(cfg, True), node.pop("b"))),
+        "pop_in_class": on(["u"], lambda oc, cfg, node: node.pop("age")),
+        "pop_readonly": on(["a"], lambda oc, cfg, node: (oc.set_readonly(cfg, True), node.pop("b"))),
+        "setdefault": on(["a"], lambda oc, cfg, node: (node.setdefault("q", 4), node.setdefault("q", 9), node.setdefault("b", 0))),
+        "update": on(
+            ["a"], lambda oc, cfg, node: (node.update({"p": 1, "b": 2}), node.update(q=3), node.update([("r", 4)]), node.p, node.b, node.q, node.r)
+        ),
+        "copies": on(["a"], lambda oc, cfg, node: (node.copy() == node, copy.copy(node) == node, copy.deepcopy(cfg) == cfg, node.l.copy() == node.l)),
+        "items_ex": on([], lambda oc, cfg, node: [key for key, _ in cfg.items_ex(resolve=False, keys=["x", "e"])]),
+        "merge_with": on(["a"], lambda oc, cfg, node: (node.merge_with({"b": 1, "new": {"z": 1}}), oc.to_container(node))),
+        "merge_with_class": on(["u"], lambda oc, cfg, node: (node.merge_with({"age": "9"}), node.age)),
+        "merge_with_unknown_key": on(["u"], lambda oc, cfg, node: node.merge_with({"nope": 1})),
+        "merge_with_readonly": on(["a"], lambda oc, cfg, node: (oc.set_readonly(cfg, True), node.merge_with({"b": 1}))),
+        "extend": on(["a", "l"], lambda oc, cfg, node: (node.extend([9, {"z": 1}]), oc.to_container(node))),
+        "index_count": on(["a", "l"], lambda oc, cfg, node: (node.index(1), node.count(3), node.index({"k": 7}))),
+        "index_absent": on(["a", "l"], lambda oc, cfg, node: node.index(99)),
+        "remove": on(["a", "l"], lambda oc, cfg, node: (node.remove(1), oc.to_container(node))),
+        "sort": lambda api: [
+            (items.sort(), list(items), items.sort(reverse=True), list(items), items.sort(key=lambda v: -v), items.reverse(), list(items))
+            for items in [api.OmegaConf.create([3, 1, 2])]
+        ],
+        "sort_readonly": lambda api: [(api.OmegaConf.set_readonly(items, True), items.sort()) for items in [api.OmegaConf.create([3, 1])]],
+        "list_get": lambda api: (api.OmegaConf.create([1, "???"]).get(0), api.OmegaConf.create([1, "???"]).get(1, "d")),
+        "list_get_out_of_range": on(["a", "l"], lambda oc, cfg, node: node.get(9, "d")),
+        "list_add": on(
+            ["a", "l"], lambda oc, cfg, node: (oc.to_container(node + [0]), oc.to_container([0] + node), type(node + [0]).__name__, len(node))
+        ),
+        "list_iadd": on(["a", "l"], lambda oc, cfg, node: (node.__iadd__([5]), len(cfg.a.l))[1]),
+        "iter_ex": lambda api: [
+            list(api.OmegaConf.create({"x": 1, "l": ["${x}", [1], "???", None]}).l._iter_ex(resolve=False)),
+            list(api.OmegaConf.create({"x": 1, "l": ["${x}", 2]}).l._iter_ex(resolve=True)),
+        ],
+        "list_merge_with": on(["a", "l"], lambda oc, cfg, node: (node.merge_with([7, 8]), oc.to_container(node))),
+        "copied_child": copied_child,
+        "copied_root": copied_root,
+        "pickled_root": pickled([]),
+        "pickled_child": pickled(["a"]),
+        "pickled_list": pickled(["a", "l"]),
+        "pickled_class": pickled(["u"]),
+        "from_dotlist": lambda api: api.OmegaConf.from_dotlist(
+            ["a.b=1", "c=[1,2]", "d", "e.f=x: y", "g=null", "h=1.5", "i=true", "j=a=b", "k=", "a.b=3"]
+        ),
+        "masked_copy": lambda api: [
+            (api.OmegaConf.masked_copy(cfg, ["a", "x", "zz"]), api.OmegaConf.get_type(api.OmegaConf.masked_copy(cfg, "u").u))
+            for cfg in [api.OmegaConf.create(NODE_CONFIG)]
+        ],
+        "masked_copy_flags": lambda api: [
+            (api.OmegaConf.set_readonly(cfg, True), api.OmegaConf.is_readonly(api.OmegaConf.masked_copy(cfg, "x")))
+            for cfg in [api.OmegaConf.create({"x": 1})]
+        ],
+        "masked_copy_list": lambda api: api.OmegaConf.masked_copy(api.OmegaConf.create([1]), "a"),
+        "missing_keys": lambda api: sorted(api.OmegaConf.missing_keys(api.OmegaConf.create({"a": "???", "b": {"c": ["???", 1]}}))),
+        "create_flags": lambda api: (
+            api.OmegaConf.is_readonly(api.OmegaConf.create({"a": 1}, flags={"readonly": True})),
+            api.OmegaConf.structured(User, flags={"allow_objects": True})._get_flag("allow_objects"),
+        ),
+        "create_parent": lambda api: api.OmegaConf.create({"v": "${x}"}, parent=api.OmegaConf.create({"x": 3})).v,
+        "equal_when_resolved": lambda api: (
+            api.OmegaConf.create({"x": 1, "a": "${x}"}) == {"x": 1, "a": 1},
+            api.OmegaConf.create({"a": "${x}"}) == {"a": "${x}"},
+        ),
+    }
+    return [pytest.param(case, id=name) for name, case in cases.items()]
+
+
+class TestNodeApi:
+    """The node API, container methods, copies and pickles that lerna uses on configs."""
+
+    @staticmethod
+    def plain(value: Any) -> Any:
+        """A result that compares equal for both implementations."""
+        plain = TestNodeApi.plain
+        if isinstance(value, dict):
+            return {key: plain(item) for key, item in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [plain(item) for item in value]
+        if type(value).__name__ in ("DictConfig", "ListConfig"):
+            api = rust_omegaconf if isinstance(value, (DictConfig, ListConfig)) else sys.modules["omegaconf"]
+            return plain(api.OmegaConf.to_container(value, resolve=False))
+        if hasattr(value, "_value") and not isinstance(value, type):
+            return plain(value._value())
+        if isinstance(value, type) or value is Any or typing.get_origin(value) is not None:
+            return str(value).replace("typing.", "")
+        return value
+
+    @staticmethod
+    def outcome(case: Any, api: Any) -> Any:
+        try:
+            return TestNodeApi.plain(case(api))
+        except Exception as error:  # noqa: BLE001
+            # omegaconf derives its key and type errors from the builtin ones raised here.
+            for base in (AttributeError, KeyError, IndexError, TypeError, ValueError):
+                if isinstance(error, base):
+                    return base
+            return type(error).__name__
+
+    @pytest.mark.parametrize("case", _node_cases())
+    def test_same_as_omegaconf(self, case: Any) -> None:
+        import omegaconf
+
+        assert self.outcome(case, rust_omegaconf) == self.outcome(case, omegaconf)
+
+    def test_nodes_move_to_the_tree_of_their_new_parent(self) -> None:
+        full = OmegaConf.create({"x": 1})
+        other = OmegaConf.create({"a": {"v": "${x}"}, "b": [1]})
+        items = other.b
+        other.a._set_parent(full)
+        # Views made before the move still reach their nodes.
+        items.append(2)
+        assert OmegaConf.to_container(other) == {"a": {"v": "${x}"}, "b": [1, 2]}
+        assert other.a.v == 1
+        other.a._set_parent(None)
+        with pytest.raises(rust_omegaconf.InterpolationKeyError):
+            _ = other.a.v
+
+    def test_pickle_of_detached_node_keeps_its_content(self) -> None:
+        full = OmegaConf.create({"x": 1})
+        node = OmegaConf.create({"v": "${x}", "w": 2})
+        node._set_parent(full)
+        loaded = pickle.loads(pickle.dumps(node))
+        assert OmegaConf.to_container(loaded) == {"v": "${x}", "w": 2}
+        assert loaded._get_parent() is None
+
+    @pytest.mark.parametrize("protocol", range(2, pickle.HIGHEST_PROTOCOL + 1))
+    def test_pickle_protocols(self, protocol: int) -> None:
+        cfg = OmegaConf.create(NODE_CONFIG)
+        loaded = pickle.loads(pickle.dumps(cfg, protocol=protocol))
+        assert loaded == cfg
+        assert OmegaConf.get_type(loaded.u) is User
+
+    def test_set_object_type(self) -> None:
+        cfg = OmegaConf.create({"u": {"name": "n", "age": 1, "color": "RED"}})
+        cfg.u._metadata.object_type = User
+        assert OmegaConf.get_type(cfg.u) is User
+        cfg.u._metadata.object_type = dict
+        assert OmegaConf.get_type(cfg.u) is dict
 
 
 class TestLoad:

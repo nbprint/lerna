@@ -1,0 +1,560 @@
+// Copyright (c) Lerna Contributors. All Rights Reserved
+//! The node API of omegaconf that works on any node of a config: its parent, its
+//! key, its raw value, its metadata and its flags.
+
+use pyo3::exceptions::{PyAttributeError, PyIndexError, PyKeyError, PyTypeError};
+use pyo3::prelude::*;
+use pyo3::types::{PyDict, PyList, PyString};
+
+use lerna::config::ConfigValue;
+use lerna::omegaconf::{Config, NodeId, ObjectType, Type, TypeSpec};
+
+use super::{
+    key_of, leaf_to_py, locate, node_view, read, schema, view_of, write,
+    MissingMandatoryValue, PyTree,
+};
+use crate::config::config_value_to_py;
+
+/// A node of a config that is not a dict or a list, as `_get_node` returns it.
+#[pyclass(name = "ValueNode", frozen)]
+pub struct PyValueNode {
+    pub tree: Py<PyTree>,
+    pub id: NodeId,
+}
+
+impl PyValueNode {
+    pub(crate) fn at(&self, py: Python<'_>) -> PyResult<(Py<PyTree>, NodeId)> {
+        locate(py, &self.tree, self.id)
+    }
+}
+
+#[pymethods]
+impl PyValueNode {
+    fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
+        let (tree, id) = self.at(py)?;
+        Ok(value(py, &tree, id)?.bind(py).repr()?.to_string())
+    }
+
+    fn __eq__(&self, py: Python<'_>, other: &Bound<'_, PyAny>) -> PyResult<bool> {
+        let (tree, id) = self.at(py)?;
+        let own = value(py, &tree, id)?;
+        let other = match other.cast::<PyValueNode>() {
+            Ok(node) => {
+                let (tree, id) = node.get().at(py)?;
+                value(py, &tree, id)?
+            }
+            Err(_) => other.clone().unbind(),
+        };
+        own.bind(py).eq(other)
+    }
+}
+
+/// The view of any node: a DictConfig, a ListConfig or a ValueNode.
+pub(crate) fn any_view(
+    py: Python<'_>,
+    tree: Py<PyTree>,
+    cfg: &Config,
+    id: NodeId,
+) -> PyResult<Py<PyAny>> {
+    if cfg.is_container(id) {
+        node_view(py, tree, cfg, id)
+    } else {
+        Ok(Py::new(py, PyValueNode { tree, id })?.into_any())
+    }
+}
+
+pub(crate) fn parent(py: Python<'_>, tree: &Py<PyTree>, id: NodeId) -> PyResult<Option<Py<PyAny>>> {
+    read(py, tree, |cfg| {
+        cfg.parent(id)
+            .map(|parent| any_view(py, tree.clone_ref(py), cfg, parent))
+            .transpose()
+    })
+}
+
+pub(crate) fn root(py: Python<'_>, tree: &Py<PyTree>, id: NodeId) -> PyResult<Py<PyAny>> {
+    read(py, tree, |cfg| {
+        any_view(py, tree.clone_ref(py), cfg, cfg.root_of(id))
+    })
+}
+
+pub(crate) fn key(py: Python<'_>, tree: &Py<PyTree>, id: NodeId) -> PyResult<Py<PyAny>> {
+    read(py, tree, |cfg| match cfg.key_of(id) {
+        Some(key) => config_value_to_py(py, &key),
+        None => Ok(py.None()),
+    })
+}
+
+/// The full key of a node, or of the item `key` would name in it.
+pub(crate) fn full_key(
+    py: Python<'_>,
+    tree: &Py<PyTree>,
+    id: NodeId,
+    key: Option<&Bound<'_, PyAny>>,
+) -> PyResult<String> {
+    let (base, is_list) = read(py, tree, |cfg| Ok((cfg.full_key(id), cfg.is_list(id))))?;
+    Ok(match key.filter(|key| !key.is_none()) {
+        None => base,
+        Some(key) if is_list => format!("{base}[{}]", key.str()?),
+        Some(key) if base.is_empty() => key.str()?.to_string(),
+        Some(key) => format!("{base}.{}", key.str()?),
+    })
+}
+
+/// The content of a node as it is stored: the value of a leaf with `???` and
+/// interpolations as written, or the nodes of a container.
+pub(crate) fn value(py: Python<'_>, tree: &Py<PyTree>, id: NodeId) -> PyResult<Py<PyAny>> {
+    read(py, tree, |cfg| {
+        if cfg.is_none(id) || cfg.is_missing(id) || cfg.is_interpolation(id) || !cfg.is_container(id)
+        {
+            return leaf_to_py(py, cfg, id);
+        }
+        let children = cfg.keys(id).into_iter().filter_map(|name| {
+            let child = cfg.child(id, &name)?;
+            Some((name, child))
+        });
+        if cfg.is_list(id) {
+            let list = PyList::empty(py);
+            for (_, child) in children {
+                list.append(any_view(py, tree.clone_ref(py), cfg, child)?)?;
+            }
+            return Ok(list.into_any().unbind());
+        }
+        let dict = PyDict::new(py);
+        for (name, child) in children {
+            let view = any_view(py, tree.clone_ref(py), cfg, child)?;
+            match cfg.typed_key(child) {
+                Some(typed) => dict.set_item(config_value_to_py(py, typed)?, view)?,
+                None => dict.set_item(name, view)?,
+            }
+        }
+        Ok(dict.into_any().unbind())
+    })
+}
+
+/// A leaf as `_value()` gives it, a container as its view.
+pub(crate) fn raw_item(
+    py: Python<'_>,
+    tree: &Py<PyTree>,
+    cfg: &Config,
+    id: NodeId,
+) -> PyResult<Py<PyAny>> {
+    if cfg.is_container(id) {
+        node_view(py, tree.clone_ref(py), cfg, id)
+    } else {
+        leaf_to_py(py, cfg, id)
+    }
+}
+
+/// Set one flag, or several with a list of names and a list of values.
+pub(crate) fn set_flag(
+    py: Python<'_>,
+    tree: &Py<PyTree>,
+    id: NodeId,
+    flags: &Bound<'_, PyAny>,
+    values: &Bound<'_, PyAny>,
+) -> PyResult<()> {
+    let pairs: Vec<(String, Option<bool>)> = if flags.is_instance_of::<PyString>() {
+        vec![(flags.extract()?, values.extract()?)]
+    } else {
+        let names: Vec<String> = flags.extract()?;
+        let values: Vec<Option<bool>> = values.extract()?;
+        if names.len() != values.len() {
+            return Err(PyTypeError::new_err(
+                "flags and values must have the same length",
+            ));
+        }
+        names.into_iter().zip(values).collect()
+    };
+    write(py, tree, |cfg| {
+        for (name, value) in &pairs {
+            cfg.set_flag(id, name, *value);
+        }
+        Ok(())
+    })
+}
+
+/// Give a node a parent to resolve interpolations and inherit flags through. The
+/// node does not become an item of the parent. A parent in another tree takes over
+/// the nodes of this node's tree.
+pub(crate) fn set_parent(
+    py: Python<'_>,
+    tree: &Py<PyTree>,
+    id: NodeId,
+    parent: Option<&Bound<'_, PyAny>>,
+) -> PyResult<()> {
+    let Some(parent) = parent.filter(|parent| !parent.is_none()) else {
+        return write(py, tree, |cfg| {
+            cfg.set_parent(id, None);
+            Ok(())
+        });
+    };
+    let (parent_tree, parent_id) = view_of(parent)?;
+    if parent_tree.is(tree) {
+        return write(py, tree, |cfg| {
+            cfg.set_parent(id, Some(parent_id));
+            Ok(())
+        });
+    }
+    let mut target = parent_tree.bind(py).try_borrow_mut()?;
+    let mut source = tree.bind(py).try_borrow_mut()?;
+    let empty = Config::new(ConfigValue::Dict(Default::default())).map_err(super::to_py_err)?;
+    let offset = target.cfg.absorb(std::mem::replace(&mut source.cfg, empty));
+    target.cfg.set_parent(id.offset(offset), Some(parent_id));
+    source.moved = Some((parent_tree.clone_ref(py), offset));
+    Ok(())
+}
+
+pub(crate) fn set_key(
+    py: Python<'_>,
+    tree: &Py<PyTree>,
+    id: NodeId,
+    key: &Bound<'_, PyAny>,
+) -> PyResult<()> {
+    let key = if key.is_none() {
+        None
+    } else {
+        Some(match key_of(key)? {
+            (name, None) => ConfigValue::String(name),
+            (_, Some(typed)) => typed,
+        })
+    };
+    write(py, tree, |cfg| {
+        cfg.set_key(id, key);
+        Ok(())
+    })
+}
+
+/// The item of a container under `key` as a node, or None when there is no such key.
+pub(crate) fn get_node(
+    py: Python<'_>,
+    tree: &Py<PyTree>,
+    id: NodeId,
+    key: &Bound<'_, PyAny>,
+    validate_access: bool,
+    throw_on_missing_value: bool,
+    throw_on_missing_key: bool,
+) -> PyResult<Option<Py<PyAny>>> {
+    read(py, tree, |cfg| {
+        if cfg.is_none(id) {
+            return Err(PyTypeError::new_err("Cannot get a node from a None config"));
+        }
+        if cfg.is_missing(id) {
+            return Err(MissingMandatoryValue::new_err(
+                "Cannot get a node from a missing config",
+            ));
+        }
+        let child = if cfg.is_list(id) {
+            let index: isize = key.extract()?;
+            let len = cfg.len(id) as isize;
+            let position = if index < 0 { index + len } else { index };
+            if !(0..len).contains(&position) {
+                return Err(PyIndexError::new_err("ListConfig index out of range"));
+            }
+            cfg.child(id, &position.to_string())
+        } else {
+            let (name, _) = key_of(key)?;
+            let child = cfg.child(id, &name);
+            if child.is_none() {
+                if throw_on_missing_key {
+                    return Err(PyKeyError::new_err(format!("Missing key {name}")));
+                }
+                if validate_access {
+                    if let Some(ObjectType::Struct(reference)) = cfg.object_type(id) {
+                        return Err(PyAttributeError::new_err(format!(
+                            "Key '{name}' not in '{}'",
+                            reference.name()
+                        )));
+                    }
+                    if cfg.get_flag(id, "struct") == Some(true) {
+                        return Err(PyAttributeError::new_err(format!(
+                            "Key '{name}' is not in struct"
+                        )));
+                    }
+                }
+            }
+            child
+        };
+        let Some(child) = child else {
+            return Ok(None);
+        };
+        if throw_on_missing_value && cfg.is_missing(child) {
+            return Err(MissingMandatoryValue::new_err(format!(
+                "Missing mandatory value: {}",
+                cfg.full_key(child)
+            )));
+        }
+        any_view(py, tree.clone_ref(py), cfg, child).map(Some)
+    })
+}
+
+/// The Python type a declared type stands for, without its `Optional`.
+fn py_type(py: Python<'_>, ty: &Type) -> PyResult<Py<PyAny>> {
+    let typing = py.import("typing")?;
+    let builtins = py.import("builtins")?;
+    let element = |spec: &TypeSpec| -> PyResult<Py<PyAny>> {
+        let inner = py_type(py, &spec.ty)?;
+        if spec.optional && spec.ty != Type::Any {
+            Ok(typing.getattr("Optional")?.get_item(inner)?.unbind())
+        } else {
+            Ok(inner)
+        }
+    };
+    Ok(match ty {
+        Type::Any => typing.getattr("Any")?.unbind(),
+        Type::Bool => builtins.getattr("bool")?.unbind(),
+        Type::Int => builtins.getattr("int")?.unbind(),
+        Type::Float => builtins.getattr("float")?.unbind(),
+        Type::Str => builtins.getattr("str")?.unbind(),
+        Type::Path => py.import("pathlib")?.getattr("Path")?.unbind(),
+        Type::List(spec) => typing.getattr("List")?.get_item(element(spec)?)?.unbind(),
+        Type::Dict(spec) => typing
+            .getattr("Dict")?
+            .get_item((builtins.getattr("str")?, element(spec)?))?
+            .unbind(),
+        Type::Enum(reference) => {
+            schema::enum_class(py, *reference).unwrap_or_else(|| py.None())
+        }
+        Type::Struct(reference) => {
+            schema::struct_class(py, *reference).unwrap_or_else(|| py.None())
+        }
+    })
+}
+
+/// The metadata of a node: its declared type, the type of what it holds, and its key.
+#[pyclass(name = "Metadata", frozen)]
+pub struct PyMetadata {
+    tree: Py<PyTree>,
+    id: NodeId,
+}
+
+#[pymethods]
+impl PyMetadata {
+    #[getter]
+    fn ref_type(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let (tree, id) = locate(py, &self.tree, self.id)?;
+        read(py, &tree, |cfg| py_type(py, &cfg.spec(id).ty))
+    }
+
+    /// The class of a structured config, `dict` or `list` for a plain container, and
+    /// None for a leaf and for a container that is None or missing.
+    #[getter]
+    fn object_type(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let (tree, id) = locate(py, &self.tree, self.id)?;
+        read(py, &tree, |cfg| {
+            if !cfg.is_container(id) || cfg.is_none(id) || cfg.is_missing(id) {
+                return Ok(py.None());
+            }
+            if let Some(ObjectType::Struct(reference)) = cfg.object_type(id) {
+                if let Some(cls) = schema::struct_class(py, reference) {
+                    return Ok(cls);
+                }
+            }
+            let name = if cfg.is_dict(id) { "dict" } else { "list" };
+            Ok(py.import("builtins")?.getattr(name)?.unbind())
+        })
+    }
+
+    #[setter]
+    fn set_object_type(&self, py: Python<'_>, value: &Bound<'_, PyAny>) -> PyResult<()> {
+        let (tree, id) = locate(py, &self.tree, self.id)?;
+        let object = if !value.is_none() && schema::is_structured(value)? {
+            Some(ObjectType::Struct(schema::struct_ref(value)?))
+        } else {
+            None
+        };
+        write(py, &tree, |cfg| {
+            cfg.set_object_type(id, object);
+            Ok(())
+        })
+    }
+
+    #[getter]
+    fn optional(&self, py: Python<'_>) -> PyResult<bool> {
+        let (tree, id) = locate(py, &self.tree, self.id)?;
+        read(py, &tree, |cfg| Ok(cfg.spec(id).optional))
+    }
+
+    #[getter]
+    fn key(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let (tree, id) = locate(py, &self.tree, self.id)?;
+        key(py, &tree, id)
+    }
+
+    /// The flags set on the node itself.
+    #[getter]
+    fn flags(&self, py: Python<'_>) -> PyResult<Py<PyDict>> {
+        let (tree, id) = locate(py, &self.tree, self.id)?;
+        let flags = PyDict::new(py);
+        for (name, value) in read(py, &tree, |cfg| Ok(cfg.flags(id)))? {
+            flags.set_item(name, value)?;
+        }
+        Ok(flags.unbind())
+    }
+}
+
+pub(crate) fn metadata(py: Python<'_>, tree: Py<PyTree>, id: NodeId) -> PyResult<Py<PyMetadata>> {
+    Py::new(py, PyMetadata { tree, id })
+}
+
+/// The methods every node has. The class must have `at(py)`.
+macro_rules! node_methods {
+    ($class:ty) => {
+        #[pymethods]
+        impl $class {
+            fn _get_parent(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
+                let (tree, id) = self.at(py)?;
+                $crate::omegaconf::node::parent(py, &tree, id)
+            }
+
+            fn _get_root(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+                let (tree, id) = self.at(py)?;
+                $crate::omegaconf::node::root(py, &tree, id)
+            }
+
+            fn _key(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+                let (tree, id) = self.at(py)?;
+                $crate::omegaconf::node::key(py, &tree, id)
+            }
+
+            #[pyo3(signature = (key=None))]
+            fn _get_full_key(
+                &self,
+                py: Python<'_>,
+                key: Option<&Bound<'_, PyAny>>,
+            ) -> PyResult<String> {
+                let (tree, id) = self.at(py)?;
+                $crate::omegaconf::node::full_key(py, &tree, id, key)
+            }
+
+            fn _is_none(&self, py: Python<'_>) -> PyResult<bool> {
+                let (tree, id) = self.at(py)?;
+                $crate::omegaconf::read(py, &tree, |cfg| Ok(cfg.is_none(id)))
+            }
+
+            fn _is_missing(&self, py: Python<'_>) -> PyResult<bool> {
+                let (tree, id) = self.at(py)?;
+                $crate::omegaconf::read(py, &tree, |cfg| Ok(cfg.is_missing(id)))
+            }
+
+            fn _is_interpolation(&self, py: Python<'_>) -> PyResult<bool> {
+                let (tree, id) = self.at(py)?;
+                $crate::omegaconf::read(py, &tree, |cfg| Ok(cfg.is_interpolation(id)))
+            }
+
+            fn _is_optional(&self, py: Python<'_>) -> PyResult<bool> {
+                let (tree, id) = self.at(py)?;
+                $crate::omegaconf::read(py, &tree, |cfg| Ok(cfg.spec(id).optional))
+            }
+
+            /// The content as it is stored: the value of a leaf with `???` and
+            /// interpolations as written, or the nodes of a container.
+            fn _value(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+                let (tree, id) = self.at(py)?;
+                $crate::omegaconf::node::value(py, &tree, id)
+            }
+
+            #[getter]
+            fn _metadata(
+                &self,
+                py: Python<'_>,
+            ) -> PyResult<Py<$crate::omegaconf::node::PyMetadata>> {
+                let (tree, id) = self.at(py)?;
+                $crate::omegaconf::node::metadata(py, tree, id)
+            }
+
+            /// The value of a flag on this node or its closest ancestor that sets it.
+            fn _get_flag(&self, py: Python<'_>, flag: &str) -> PyResult<Option<bool>> {
+                let (tree, id) = self.at(py)?;
+                $crate::omegaconf::read(py, &tree, |cfg| Ok(cfg.get_flag(id, flag)))
+            }
+
+            /// The value of a flag set on this node itself.
+            fn _get_node_flag(&self, py: Python<'_>, flag: &str) -> PyResult<Option<bool>> {
+                let (tree, id) = self.at(py)?;
+                $crate::omegaconf::read(py, &tree, |cfg| Ok(cfg.node_flag(id, flag)))
+            }
+
+            /// Set one flag, or several with a list of names and a list of values.
+            /// Returns the node.
+            #[pyo3(signature = (flags, values))]
+            fn _set_flag<'py>(
+                slf: &Bound<'py, Self>,
+                flags: &Bound<'py, PyAny>,
+                values: &Bound<'py, PyAny>,
+            ) -> PyResult<Bound<'py, Self>> {
+                let py = slf.py();
+                let (tree, id) = slf.get().at(py)?;
+                $crate::omegaconf::node::set_flag(py, &tree, id, flags, values)?;
+                Ok(slf.clone())
+            }
+
+            #[pyo3(signature = (parent))]
+            fn _set_parent(&self, py: Python<'_>, parent: Option<&Bound<'_, PyAny>>) -> PyResult<()> {
+                let (tree, id) = self.at(py)?;
+                $crate::omegaconf::node::set_parent(py, &tree, id, parent)
+            }
+
+            fn _set_key(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<()> {
+                let (tree, id) = self.at(py)?;
+                $crate::omegaconf::node::set_key(py, &tree, id, key)
+            }
+        }
+    };
+}
+
+/// The methods of a node that has items. The class must have `at(py)`.
+macro_rules! container_methods {
+    ($class:ty) => {
+        #[pymethods]
+        impl $class {
+            /// The item under `key` as a node, or None when there is no such key.
+            #[pyo3(signature = (key, validate_access=true, validate_key=true, throw_on_missing_value=false, throw_on_missing_key=false))]
+            fn _get_node(
+                &self,
+                py: Python<'_>,
+                key: &Bound<'_, PyAny>,
+                validate_access: bool,
+                validate_key: bool,
+                throw_on_missing_value: bool,
+                throw_on_missing_key: bool,
+            ) -> PyResult<Option<Py<PyAny>>> {
+                let _ = validate_key;
+                let (tree, id) = self.at(py)?;
+                $crate::omegaconf::node::get_node(
+                    py,
+                    &tree,
+                    id,
+                    key,
+                    validate_access,
+                    throw_on_missing_value,
+                    throw_on_missing_key,
+                )
+            }
+
+            #[pyo3(signature = (key, validate_access=true, validate_key=true, throw_on_missing_value=false, throw_on_missing_key=false))]
+            fn _get_child(
+                &self,
+                py: Python<'_>,
+                key: &Bound<'_, PyAny>,
+                validate_access: bool,
+                validate_key: bool,
+                throw_on_missing_value: bool,
+                throw_on_missing_key: bool,
+            ) -> PyResult<Option<Py<PyAny>>> {
+                self._get_node(
+                    py,
+                    key,
+                    validate_access,
+                    validate_key,
+                    throw_on_missing_value,
+                    throw_on_missing_key,
+                )
+            }
+        }
+    };
+}
+
+pub(crate) use container_methods;
+pub(crate) use node_methods;
+
+node_methods!(PyValueNode);

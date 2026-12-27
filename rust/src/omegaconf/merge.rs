@@ -52,6 +52,16 @@ impl Config {
         self.merge_nodes(self.root, other, other.root, mode)
     }
 
+    /// Merge another config into a node of this one.
+    pub fn merge_node_with(
+        &mut self,
+        id: NodeId,
+        other: &Config,
+        mode: ListMergeMode,
+    ) -> Result<()> {
+        self.merge_nodes(id, other, other.root, mode)
+    }
+
     /// Copy a node of another config, and everything below it, as a detached node.
     pub(crate) fn graft(&mut self, src: &Config, node: NodeId) -> NodeId {
         let mut copy = src.node(node).clone();
