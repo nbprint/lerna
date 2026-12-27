@@ -11,6 +11,9 @@ from omegaconf.errors import InterpolationResolutionError
 from lerna._internal.omegaconf_compat import _HAS_MISSING_LITERALS, _is_missing_value
 from lerna.errors import ConfigCompositionException
 
+_defaults_list_interpolation_pattern: Pattern[str] = re.compile(r"\${\s*([^{}]*?)\s*}")
+_legacy_interpolation_pattern: Pattern[str] = re.compile(r"\${defaults\.\d+\.")
+
 
 def _normalize_path(path: str) -> str:
     """Normalize a config path by resolving . and .. segments.
@@ -224,6 +227,10 @@ class InputDefault:
     def is_interpolation(self) -> bool:
         raise NotImplementedError()
 
+    def is_legacy_interpolation(self) -> bool:
+        name = self.get_name()
+        return isinstance(name, str) and re.search(_legacy_interpolation_pattern, name) is not None
+
     def is_missing(self) -> bool:
         """
         True if the name of the config is '???'
@@ -238,19 +245,31 @@ class InputDefault:
         """Resolve the path and retain its final choice's literal identity."""
         assert val is not None
         was_missing = _is_missing_value(val if "/" not in val else val.rsplit("/", 1)[-1])
-        node = OmegaConf.create({"_dummy_": val})
-        node._set_parent(known_choices)
-        try:
-            ret = node["_dummy_"]
-            assert isinstance(ret, str)
-        except InterpolationResolutionError:
-            options = [x for x in known_choices if x != "defaults" and isinstance(x, str)]
-            if len(options) > 0:
-                options_str = ", ".join(options)
-                msg = f"Error resolving interpolation '{val}', possible interpolation keys: {options_str}"
-            else:
-                msg = f"Error resolving interpolation '{val}'"
-            raise ConfigCompositionException(msg)
+
+        def replace(match: re.Match[str]) -> str:
+            key = match.group(1).strip()
+            if key in known_choices:
+                choice = known_choices[key]
+                if isinstance(choice, str):
+                    return choice
+            return match.group(0)
+
+        ret = _defaults_list_interpolation_pattern.sub(replace, val)
+        if "${" in ret:
+            # Hydra stops here. Lerna still lets OmegaConf resolve what is not a config group choice, such as ${oc.env:NAME}.
+            node = OmegaConf.create({"_dummy_": ret})
+            node._set_parent(known_choices)
+            try:
+                ret = node["_dummy_"]
+                assert isinstance(ret, str)
+            except InterpolationResolutionError:
+                options = [x for x in known_choices if x != "defaults" and isinstance(x, str)]
+                if len(options) > 0:
+                    options_str = ", ".join(options)
+                    msg = f"Error resolving interpolation '{val}', possible interpolation keys: {options_str}"
+                else:
+                    msg = f"Error resolving interpolation '{val}'"
+                raise ConfigCompositionException(msg)
 
         name = ret.rsplit("/", 1)[-1]
         if _HAS_MISSING_LITERALS and not was_missing and _is_missing_value(name):
@@ -438,6 +457,10 @@ class ConfigDefault(InputDefault):
         node = AnyNode(path)
         return node._is_interpolation()
 
+    def is_legacy_interpolation(self) -> bool:
+        assert self.path is not None
+        return re.search(_legacy_interpolation_pattern, self.path) is not None
+
     def resolve_interpolation(self, known_choices: DictConfig) -> None:
         assert self.path is not None
         absolute = self.path.startswith("/")
@@ -453,9 +476,6 @@ class ConfigDefault(InputDefault):
 
     def is_external_append(self) -> bool:
         return False
-
-
-_legacy_interpolation_pattern: Pattern[str] = re.compile(r"\${defaults\.\d\.")
 
 
 @dataclass(repr=False)
@@ -566,7 +586,7 @@ class GroupDefault(InputDefault):
     def resolve_interpolation(self, known_choices: DictConfig) -> None:
         name = self.get_name()
         if name is not None:
-            if re.match(_legacy_interpolation_pattern, name) is not None:
+            if self.is_legacy_interpolation():
                 msg = dedent(
                     f"""
 Defaults list element '{self.get_override_key()}={name}' is using a deprecated interpolation form.
