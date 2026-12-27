@@ -1,19 +1,30 @@
 # Copyright (c) Facebook, Inc. and its affiliates. All Rights Reserved
+import inspect
 import os
+import pickle
 import re
 import subprocess
 import sys
+from contextlib import nullcontext
 from logging import getLogger
 from pathlib import Path
 from textwrap import dedent
-from typing import Any
+from typing import Any, cast
+from unittest.mock import Mock, patch
 
 from omegaconf import DictConfig, OmegaConf
-from pytest import mark, param, raises
+from pytest import mark, param, raises, warns
 
-from lerna import MissingConfigException
+from lerna import MissingConfigException, main
+from lerna._internal.hydra import Hydra
+from lerna.core import utils as core_utils
+from lerna.core.config_loader import ConfigLoader
+from lerna.core.config_store import ConfigStore
 from lerna.core.hydra_config import HydraConfig
+from lerna.core.override_parser.overrides_parser import OverridesParser
+from lerna.core.override_parser.types import Override
 from lerna.core.plugins import Plugins
+from lerna.errors import ConfigCompositionException
 from lerna.experimental.callback import Callback
 from lerna.test_utils.test_utils import (
     TSweepRunner,
@@ -30,8 +41,16 @@ from lerna.test_utils.test_utils import (
     verify_dir_outputs,
 )
 from lerna.tests.test_apps.app_instantiate_exception.my_app import InstantiationCase
+from lerna.types import RunMode
+from lerna.utils import execution_whitelist
 
 chdir_hydra_root()
+
+register_resolver = (
+    OmegaConf.register_resolver
+    if "annotation_validation" in inspect.signature(OmegaConf.register_resolver).parameters
+    else OmegaConf.register_new_resolver
+)
 
 HIDDEN_HYDRA_FRAME = f'File "{os.path.join(os.devnull, "Hydra frames hidden")}", line 1, in omitted'
 
@@ -892,6 +911,23 @@ def test_help(tmpdir: Path, script: str, flags: list[str], overrides: list[str],
     cmd.extend(flags)
     result, _err = run_python_script(cmd)
     assert_text_same(result, expected.format(script=script))
+
+
+@mark.parametrize("parsed_overrides", [None, []])
+def test_get_mode_preserves_custom_config_loader(hydra_restore_singletons: Any, parsed_overrides: list[Override] | None) -> None:
+    loader = Mock(spec=ConfigLoader)
+    loader.load_configuration.return_value = OmegaConf.create({"hydra": {"mode": RunMode.MULTIRUN}})
+    loader.get_mode.side_effect = lambda config_name, overrides: ConfigLoader.get_mode(cast(ConfigLoader, loader), config_name, overrides)
+    hydra = Hydra(task_name="test", config_loader=cast(ConfigLoader, loader))
+
+    assert hydra.get_mode("config", [], parsed_overrides) == RunMode.MULTIRUN
+    loader.load_configuration.assert_called_once_with(
+        config_name="config",
+        overrides=[],
+        run_mode=RunMode.MULTIRUN,
+        from_shell=True,
+        validate_sweep_overrides=False,
+    )
 
 
 def test_shell_completion_help(tmpdir: Path) -> None:
@@ -1939,6 +1975,28 @@ def test_hydra_resolver_in_output_dir(tmpdir: Path, multirun: bool) -> None:
             id="multi_run_config",
         ),
         param(
+            ["hydra.mode=RUN", "hydra={mode:MULTIRUN}"],
+            dedent("""\
+                [HYDRA] Launching 1 jobs locally
+                [HYDRA] \t#0 : hydra={mode:MULTIRUN}
+                RunMode.MULTIRUN"""),
+            False,
+            False,
+            None,
+            id="later_parent_map_selects_multirun",
+        ),
+        param(
+            ["x=1", "++hydra.mode=MULTIRUN"],
+            dedent("""\
+                [HYDRA] Launching 1 jobs locally
+                [HYDRA] \t#0 : x=1
+                RunMode.MULTIRUN"""),
+            False,
+            False,
+            None,
+            id="multi_run_force_add_override",
+        ),
+        param(
             ["--multirun", "x=1"],
             dedent(
                 """\
@@ -2087,6 +2145,266 @@ def test_hydra_mode(
         )
 
 
+@mark.parametrize(
+    "args,primary_mode,expected_mode,expected_values,forced_mode",
+    [
+        (["x=1"], None, RunMode.RUN, [1], False),
+        (["x=1", "hydra.mode=RUN"], None, RunMode.RUN, [1], False),
+        (
+            ["x=1,2", "hydra.mode=MULTIRUN"],
+            None,
+            RunMode.MULTIRUN,
+            [1, 2],
+            False,
+        ),
+        (["--multirun", "x=1,2"], None, RunMode.MULTIRUN, [1, 2], True),
+        (
+            ["--multirun", "x=1,2", "hydra.mode=RUN"],
+            None,
+            RunMode.MULTIRUN,
+            [1, 2],
+            True,
+        ),
+        (["x=1,2"], "MULTIRUN", RunMode.MULTIRUN, [1, 2], False),
+        (
+            ["x=1,2", "hydra.mode=RUN", "hydra={mode:MULTIRUN}"],
+            None,
+            RunMode.MULTIRUN,
+            [1, 2],
+            False,
+        ),
+    ],
+)
+def test_cli_reuses_parsed_overrides(
+    hydra_restore_singletons: Any,
+    monkeypatch: Any,
+    tmp_path: Path,
+    args: list[str],
+    primary_mode: str | None,
+    expected_mode: RunMode,
+    expected_values: list[int],
+    forced_mode: bool,
+) -> None:
+    ConfigStore.instance().store(
+        name="override_reuse",
+        node={"x": 0, "hydra": {"mode": primary_mode}},
+    )
+    jobs: list[tuple[int, RunMode | None]] = []
+
+    @main(config_path=None, config_name="override_reuse")
+    def task(cfg: DictConfig) -> None:
+        hydra_cfg = HydraConfig.get()
+        jobs.append((cfg.x, hydra_cfg.mode))
+        if forced_mode:
+            assert "hydra.mode=MULTIRUN" in hydra_cfg.overrides.hydra
+
+    extra_overrides = [
+        f"hydra.run.dir={normalize_path_for_override(tmp_path)}",
+        f"hydra.sweep.dir={normalize_path_for_override(tmp_path)}",
+        "hydra.job.chdir=False",
+    ]
+    overrides = [arg for arg in args if arg != "--multirun"] + extra_overrides
+    monkeypatch.setattr(sys, "argv", ["app.py", *args, *extra_overrides])
+    parse_calls: list[list[str]] = []
+    original_parse = OverridesParser.parse_overrides
+
+    def record_parse(parser: OverridesParser, overrides: list[str]) -> list[Override]:
+        parse_calls.append(list(overrides))
+        return original_parse(parser, overrides)
+
+    with patch.object(OverridesParser, "parse_overrides", autospec=True, side_effect=record_parse):
+        warning = (
+            warns(UserWarning, match="Running Hydra app with --multirun") if "--multirun" in args and "hydra.mode=RUN" in args else nullcontext()
+        )
+        with warning:
+            task()
+
+    assert jobs == [(value, expected_mode) for value in expected_values]
+    assert sum(call[: len(overrides)] == overrides for call in parse_calls) == 1
+
+
+@mark.parametrize(
+    "config_name,overrides,expected",
+    [
+        ("config", [], None),
+        ("config_multirun", [], RunMode.MULTIRUN),
+        ("config_primary_reference", [], RunMode.RUN),
+        ("config_multirun", ["hydra.mode=RUN"], RunMode.RUN),
+        ("config_multirun", ["hydra.mode=null"], None),
+        ("config", ["hydra.mode=RUN", "hydra.mode=MULTIRUN"], RunMode.MULTIRUN),
+        (
+            "config",
+            ["hydra.mode=RUN", "hydra={mode:MULTIRUN}"],
+            RunMode.MULTIRUN,
+        ),
+        (
+            "config",
+            ["hydra={mode:MULTIRUN}", "hydra.mode=RUN"],
+            RunMode.RUN,
+        ),
+        ("config", ["++hydra.mode=MULTIRUN"], RunMode.MULTIRUN),
+    ],
+)
+def test_hydra_mode_discovery_does_not_compose(
+    hydra_restore_singletons: Any,
+    config_name: str,
+    overrides: list[str],
+    expected: RunMode | None,
+) -> None:
+    hydra = Hydra.create_main_hydra_file_or_module(
+        calling_file="lerna/tests/test_apps/app_print_hydra_mode/my_app.py",
+        calling_module=None,
+        config_path="conf",
+        job_name="test",
+    )
+    with patch.object(hydra, "compose_config", side_effect=AssertionError):
+        assert (
+            hydra.get_mode(
+                config_name,
+                overrides,
+                OverridesParser.create().parse_overrides(overrides),
+            )
+            == expected
+        )
+
+
+def test_hydra_mode_requires_parsed_overrides(hydra_restore_singletons: Any) -> None:
+    hydra = Hydra.create_main_hydra_file_or_module(
+        calling_file="lerna/tests/test_apps/app_print_hydra_mode/my_app.py",
+        calling_module=None,
+        config_path="conf",
+        job_name="test",
+    )
+    with raises(AssertionError, match="parsed_overrides must be provided"):
+        hydra.get_mode("config", [])
+
+
+def test_hydra_mode_from_packaged_primary_is_ignored(tmpdir: Path) -> None:
+    out, _ = run_python_script(
+        [
+            "lerna/tests/test_apps/app_print_hydra_mode/my_app.py",
+            "--config-name=config_packaged_mode",
+            f"hydra.run.dir={normalize_path_for_override(tmpdir)}",
+            "hydra.job.chdir=False",
+        ]
+    )
+    assert out.strip() == "RunMode.RUN"
+
+
+def test_primary_mode_discovery_ignores_cli_value_overrides(
+    hydra_restore_singletons: Any,
+) -> None:
+    hydra = Hydra.create_main_hydra_file_or_module(
+        calling_file="lerna/tests/test_apps/app_print_hydra_mode/my_app.py",
+        calling_module=None,
+        config_path="conf",
+        job_name="test",
+    )
+    with patch.object(hydra, "compose_config", side_effect=AssertionError):
+        overrides = ["x=MULTIRUN"]
+        assert (
+            hydra.get_mode(
+                "config_primary_reference",
+                overrides,
+                OverridesParser.create().parse_overrides(overrides),
+            )
+            == RunMode.RUN
+        )
+
+
+def test_primary_mode_cannot_change_during_composition() -> None:
+    err = run_with_error(
+        [
+            "lerna/tests/test_apps/app_print_hydra_mode/my_app.py",
+            "--config-name=config_primary_reference",
+            "x=MULTIRUN",
+        ]
+    )
+    assert "hydra.mode changed during config composition" in err
+
+
+def test_cli_mode_cannot_interpolate_cli_value_override(
+    hydra_restore_singletons: Any,
+) -> None:
+    hydra = Hydra.create_main_hydra_file_or_module(
+        calling_file="lerna/tests/test_apps/app_print_hydra_mode/my_app.py",
+        calling_module=None,
+        config_path="conf",
+        job_name="test",
+    )
+    with (
+        patch.object(hydra, "compose_config", side_effect=AssertionError),
+        raises(
+            ConfigCompositionException,
+            match="command-line override must be resolvable",
+        ),
+    ):
+        overrides = ["hydra.mode=${y}", "+y=MULTIRUN"]
+        hydra.get_mode(
+            "config_primary_reference",
+            overrides,
+            OverridesParser.create().parse_overrides(overrides),
+        )
+
+
+def test_mode_resolver_result_is_not_resolved_twice(
+    hydra_restore_singletons: Any,
+) -> None:
+    hydra = Hydra.create_main_hydra_file_or_module(
+        calling_file="lerna/tests/test_apps/app_print_hydra_mode/my_app.py",
+        calling_module=None,
+        config_path="conf",
+        job_name="test",
+    )
+    register_resolver("test_outer_mode", lambda: "${test_inner_mode:}", replace=True)
+    register_resolver("test_inner_mode", lambda: "MULTIRUN", replace=True)
+    try:
+        with raises(ConfigCompositionException, match="Invalid hydra.mode"):
+            overrides = ["hydra.mode=${test_outer_mode:}"]
+            hydra.get_mode(
+                "config",
+                overrides,
+                OverridesParser.create().parse_overrides(overrides),
+            )
+    finally:
+        OmegaConf.clear_resolver("test_outer_mode")
+        OmegaConf.clear_resolver("test_inner_mode")
+
+
+def test_hydra_mode_from_primary_config(tmpdir: Path) -> None:
+    out, _ = run_python_script(
+        [
+            "lerna/tests/test_apps/app_print_hydra_mode/my_app.py",
+            "--config-name=config_multirun",
+            "x=1,2",
+            f"hydra.sweep.dir={normalize_path_for_override(tmpdir)}",
+            "hydra.job.chdir=False",
+        ]
+    )
+    assert out.count("RunMode.MULTIRUN") == 2
+
+
+def test_hydra_mode_from_config_group_is_rejected(tmpdir: Path) -> None:
+    err = run_with_error(
+        [
+            "lerna/tests/test_apps/app_print_hydra_mode/my_app.py",
+            "--config-name=config_group_mode",
+            f"hydra.run.dir={normalize_path_for_override(tmpdir)}",
+        ]
+    )
+    assert "hydra.mode changed during config composition" in err
+
+
+def test_hydra_mode_requires_resolvable_primary_value() -> None:
+    err = run_with_error(
+        [
+            "lerna/tests/test_apps/app_print_hydra_mode/my_app.py",
+            "--config-name=config_unresolved_mode",
+        ]
+    )
+    assert "hydra.mode must be resolvable from the primary config" in err
+
+
 def test_hydra_runtime_choice_1882(tmpdir: Path) -> None:
     cmd = [
         "lerna/tests/test_apps/app_with_cfg_groups/my_app_with_runtime_choices_print.py",
@@ -2116,6 +2434,11 @@ def test_hydra_runtime_choice_1882(tmpdir: Path) -> None:
 
 
 RESOLVED: dict[str, Any] = {}
+CALLBACK_EVENTS: list[str] = []
+CALLBACK_JOB_RETURNS: list[Any] = []
+CALLBACK_SERIALIZED_JOB_RETURNS: list[Any] = []
+CALLBACK_JOB_RETURN_HANDOFFS: list[bool] = []
+CALLBACK_SERIALIZATION_ERRORS: list[BaseException] = []
 
 
 class ControllerProbe(Callback):
@@ -2130,6 +2453,379 @@ class ComposeProbe(Callback):
 
     def __init__(self, compose_cwd: str) -> None:
         RESOLVED["compose_cwd"] = compose_cwd
+
+
+class LifecycleCallback(Callback):
+    def on_run_start(self, config: DictConfig, **kwargs: Any) -> None:
+        CALLBACK_EVENTS.append("run_start")
+
+    def on_run_end(self, config: DictConfig, **kwargs: Any) -> None:
+        job_return = kwargs["job_return"]
+        CALLBACK_JOB_RETURNS.append(job_return)
+        CALLBACK_EVENTS.append(f"run_end:{job_return.status.name}:{type(job_return._return_value).__name__}")
+
+    def on_multirun_start(self, config: DictConfig, **kwargs: Any) -> None:
+        CALLBACK_EVENTS.append("multirun_start")
+
+    def on_multirun_end(self, config: DictConfig, **kwargs: Any) -> None:
+        CALLBACK_EVENTS.append("multirun_end")
+
+    def on_job_start(self, config: DictConfig, **kwargs: Any) -> None:
+        CALLBACK_EVENTS.append("job_start")
+
+    def on_job_end(self, config: DictConfig, job_return: Any, **kwargs: Any) -> None:
+        CALLBACK_JOB_RETURNS.append(job_return)
+        CALLBACK_EVENTS.append(f"job_end:{job_return.status.name}:{type(job_return._return_value).__name__}")
+
+
+class SerializingLifecycleCallback(LifecycleCallback):
+    def on_job_end(self, config: DictConfig, job_return: Any, **kwargs: Any) -> None:
+        error = job_return._return_value
+        CALLBACK_JOB_RETURN_HANDOFFS.append(core_utils._JOB_RETURN_HANDOFF_KEY in error.__dict__)
+        try:
+            CALLBACK_SERIALIZED_JOB_RETURNS.append(
+                pickle.loads(pickle.dumps(job_return))  # nosec B301: trusted test data
+            )
+        except BaseException as e:  # noqa: BLE001
+            CALLBACK_SERIALIZATION_ERRORS.append(e)
+        super().on_job_end(config=config, job_return=job_return, **kwargs)
+
+
+class StartExitLifecycleCallback(LifecycleCallback):
+    def on_run_start(self, config: DictConfig, **kwargs: Any) -> None:
+        super().on_run_start(config, **kwargs)
+        raise SystemExit(3)
+
+    def on_multirun_start(self, config: DictConfig, **kwargs: Any) -> None:
+        super().on_multirun_start(config, **kwargs)
+        raise SystemExit(3)
+
+
+def test_run_end_callback_runs_when_run_start_exits(
+    hydra_restore_singletons: Any,
+    hydra_task_runner: TTaskRunner,
+) -> None:
+    CALLBACK_EVENTS.clear()
+
+    with (
+        raises(SystemExit) as exc_info,
+        execution_whitelist("lerna.tests.test_hydra.StartExitLifecycleCallback"),
+        hydra_task_runner(
+            calling_file="lerna/tests/test_apps/simple_app/my_app.py",
+            calling_module=None,
+            config_path=None,
+            config_name=None,
+            overrides=["+hydra.callbacks.lifecycle._target_=lerna.tests.test_hydra.StartExitLifecycleCallback"],
+        ),
+    ):
+        pass
+
+    assert exc_info.value.code == 3
+    assert CALLBACK_EVENTS == ["run_start", "run_end:FAILED:SystemExit"]
+
+
+def test_run_end_callback_runs_when_run_job_raises(
+    hydra_restore_singletons: Any,
+    hydra_task_runner: TTaskRunner,
+    monkeypatch: Any,
+) -> None:
+    CALLBACK_EVENTS.clear()
+
+    class UntrustedJobReturnError(RuntimeError):
+        @property
+        def job_return(self) -> Any:
+            raise AssertionError("Hydra must not inspect exception.job_return")
+
+    failure = UntrustedJobReturnError("job setup failed")
+
+    def fail_run_job(**kwargs: Any) -> None:
+        raise failure
+
+    monkeypatch.setattr("lerna._internal.hydra.run_job", fail_run_job)
+
+    with (
+        raises(UntrustedJobReturnError) as exc_info,
+        execution_whitelist("lerna.tests.test_hydra.LifecycleCallback"),
+        hydra_task_runner(
+            calling_file="lerna/tests/test_apps/simple_app/my_app.py",
+            calling_module=None,
+            config_path=None,
+            config_name=None,
+            overrides=["+hydra.callbacks.lifecycle._target_=lerna.tests.test_hydra.LifecycleCallback"],
+        ),
+    ):
+        pass
+
+    assert exc_info.value is failure
+    assert CALLBACK_EVENTS == [
+        "run_start",
+        "run_end:FAILED:UntrustedJobReturnError",
+    ]
+
+
+def test_run_end_receives_job_return_handed_off_by_run_job(
+    hydra_restore_singletons: Any,
+    hydra_task_runner: TTaskRunner,
+    monkeypatch: Any,
+) -> None:
+    CALLBACK_EVENTS.clear()
+    CALLBACK_JOB_RETURNS.clear()
+    CALLBACK_SERIALIZED_JOB_RETURNS.clear()
+    CALLBACK_JOB_RETURN_HANDOFFS.clear()
+    CALLBACK_SERIALIZATION_ERRORS.clear()
+
+    def exit_task(_: Any, __: DictConfig) -> None:
+        raise SystemExit(3)
+
+    monkeypatch.setattr("lerna.test_utils.test_utils.TaskTestFunction.__call__", exit_task)
+
+    with (
+        raises(SystemExit) as exc_info,
+        execution_whitelist("lerna.tests.test_hydra.SerializingLifecycleCallback"),
+        hydra_task_runner(
+            calling_file="lerna/tests/test_apps/simple_app/my_app.py",
+            calling_module=None,
+            config_path=None,
+            config_name=None,
+            overrides=["+hydra.callbacks.lifecycle._target_=lerna.tests.test_hydra.SerializingLifecycleCallback"],
+        ),
+    ):
+        pass
+
+    assert exc_info.value.code == 3
+    assert CALLBACK_EVENTS == [
+        "run_start",
+        "job_start",
+        "job_end:FAILED:SystemExit",
+        "run_end:FAILED:SystemExit",
+    ]
+    assert CALLBACK_JOB_RETURN_HANDOFFS == [False]
+    assert CALLBACK_SERIALIZATION_ERRORS == []
+    assert len(CALLBACK_SERIALIZED_JOB_RETURNS) == 1
+    assert core_utils._JOB_RETURN_HANDOFF_KEY not in CALLBACK_SERIALIZED_JOB_RETURNS[0]._return_value.__dict__
+    assert len(CALLBACK_JOB_RETURNS) == 2
+    job_return = CALLBACK_JOB_RETURNS[0]
+    assert CALLBACK_JOB_RETURNS[1] is job_return
+    assert job_return.status.name == "FAILED"
+    assert job_return._return_value is exc_info.value
+
+
+def test_run_end_receives_job_return_for_flush_system_exit(
+    hydra_restore_singletons: Any,
+    hydra_task_runner: TTaskRunner,
+    monkeypatch: Any,
+) -> None:
+    CALLBACK_EVENTS.clear()
+    CALLBACK_JOB_RETURNS.clear()
+
+    flush_error = SystemExit(3)
+
+    def complete_task(_: Any, __: DictConfig) -> str:
+        return "completed"
+
+    def fail_flushing() -> None:
+        raise flush_error
+
+    monkeypatch.setattr("lerna.test_utils.test_utils.TaskTestFunction.__call__", complete_task)
+    monkeypatch.setattr("lerna.core.utils._flush_loggers", fail_flushing)
+
+    with (
+        raises(SystemExit) as exc_info,
+        execution_whitelist("lerna.tests.test_hydra.LifecycleCallback"),
+        hydra_task_runner(
+            calling_file="lerna/tests/test_apps/simple_app/my_app.py",
+            calling_module=None,
+            config_path=None,
+            config_name=None,
+            overrides=["+hydra.callbacks.lifecycle._target_=lerna.tests.test_hydra.LifecycleCallback"],
+        ),
+    ):
+        pass
+
+    assert exc_info.value is flush_error
+    assert CALLBACK_EVENTS == [
+        "run_start",
+        "job_start",
+        "job_end:FAILED:SystemExit",
+        "run_end:FAILED:SystemExit",
+    ]
+    assert len(CALLBACK_JOB_RETURNS) == 2
+    job_return = CALLBACK_JOB_RETURNS[0]
+    assert CALLBACK_JOB_RETURNS[1] is job_return
+    assert job_return.status.name == "FAILED"
+    assert job_return._return_value is flush_error
+
+
+def test_run_end_receives_task_failure_for_flush_system_exit(
+    hydra_restore_singletons: Any,
+    hydra_task_runner: TTaskRunner,
+    monkeypatch: Any,
+) -> None:
+    CALLBACK_EVENTS.clear()
+    CALLBACK_JOB_RETURNS.clear()
+
+    task_error = RuntimeError("task failure")
+    flush_error = SystemExit(3)
+
+    def fail_task(_: Any, __: DictConfig) -> None:
+        raise task_error
+
+    def fail_flushing() -> None:
+        raise flush_error
+
+    monkeypatch.setattr("lerna.test_utils.test_utils.TaskTestFunction.__call__", fail_task)
+    monkeypatch.setattr("lerna.core.utils._flush_loggers", fail_flushing)
+
+    with (
+        raises(SystemExit) as exc_info,
+        execution_whitelist("lerna.tests.test_hydra.LifecycleCallback"),
+        hydra_task_runner(
+            calling_file="lerna/tests/test_apps/simple_app/my_app.py",
+            calling_module=None,
+            config_path=None,
+            config_name=None,
+            overrides=["+hydra.callbacks.lifecycle._target_=lerna.tests.test_hydra.LifecycleCallback"],
+        ),
+    ):
+        pass
+
+    assert exc_info.value is flush_error
+    assert CALLBACK_EVENTS == [
+        "run_start",
+        "job_start",
+        "job_end:FAILED:RuntimeError",
+        "run_end:FAILED:RuntimeError",
+    ]
+    assert len(CALLBACK_JOB_RETURNS) == 2
+    job_return = CALLBACK_JOB_RETURNS[0]
+    assert CALLBACK_JOB_RETURNS[1] is job_return
+    assert job_return.status.name == "FAILED"
+    assert job_return._return_value is task_error
+
+
+def test_multirun_end_callback_runs_when_multirun_start_exits(
+    hydra_restore_singletons: Any,
+    hydra_sweep_runner: TSweepRunner,
+    tmpdir: Path,
+) -> None:
+    CALLBACK_EVENTS.clear()
+
+    with (
+        raises(SystemExit) as exc_info,
+        execution_whitelist("lerna.tests.test_hydra.StartExitLifecycleCallback"),
+        hydra_sweep_runner(
+            calling_file="lerna/tests/test_apps/simple_app/my_app.py",
+            calling_module=None,
+            config_path=None,
+            config_name=None,
+            task_function=None,
+            overrides=["+hydra.callbacks.lifecycle._target_=lerna.tests.test_hydra.StartExitLifecycleCallback"],
+            temp_dir=tmpdir,
+        ),
+    ):
+        pass
+
+    assert exc_info.value.code == 3
+    assert CALLBACK_EVENTS == ["multirun_start", "multirun_end"]
+
+
+def test_multirun_end_callback_runs_when_sweeper_initialization_raises(
+    hydra_restore_singletons: Any,
+    hydra_sweep_runner: TSweepRunner,
+    monkeypatch: Any,
+    tmpdir: Path,
+) -> None:
+    CALLBACK_EVENTS.clear()
+
+    def fail_sweeper_initialization(*args: Any, **kwargs: Any) -> None:
+        raise RuntimeError("sweeper setup failed")
+
+    monkeypatch.setattr(Plugins, "instantiate_sweeper", fail_sweeper_initialization)
+
+    with (
+        raises(RuntimeError, match="sweeper setup failed"),
+        execution_whitelist("lerna.tests.test_hydra.LifecycleCallback"),
+        hydra_sweep_runner(
+            calling_file="lerna/tests/test_apps/simple_app/my_app.py",
+            calling_module=None,
+            config_path=None,
+            config_name=None,
+            task_function=None,
+            overrides=["+hydra.callbacks.lifecycle._target_=lerna.tests.test_hydra.LifecycleCallback"],
+            temp_dir=tmpdir,
+        ),
+    ):
+        pass
+
+    assert CALLBACK_EVENTS == ["multirun_start", "multirun_end"]
+
+
+def test_multirun_end_callback_runs_when_sweeper_execution_raises(
+    hydra_restore_singletons: Any,
+    hydra_sweep_runner: TSweepRunner,
+    monkeypatch: Any,
+    tmpdir: Path,
+) -> None:
+    CALLBACK_EVENTS.clear()
+
+    class FailingSweeper:
+        def sweep(self, arguments: Any) -> None:
+            raise RuntimeError("sweeper failed")
+
+    def instantiate_failing_sweeper(*args: Any, **kwargs: Any) -> FailingSweeper:
+        return FailingSweeper()
+
+    monkeypatch.setattr(Plugins, "instantiate_sweeper", instantiate_failing_sweeper)
+
+    with (
+        raises(RuntimeError, match="sweeper failed"),
+        execution_whitelist("lerna.tests.test_hydra.LifecycleCallback"),
+        hydra_sweep_runner(
+            calling_file="lerna/tests/test_apps/simple_app/my_app.py",
+            calling_module=None,
+            config_path=None,
+            config_name=None,
+            task_function=None,
+            overrides=["+hydra.callbacks.lifecycle._target_=lerna.tests.test_hydra.LifecycleCallback"],
+            temp_dir=tmpdir,
+        ),
+    ):
+        pass
+
+    assert CALLBACK_EVENTS == ["multirun_start", "multirun_end"]
+
+
+def test_multirun_end_callback_runs_when_job_raises_system_exit(
+    hydra_restore_singletons: Any,
+    hydra_sweep_runner: TSweepRunner,
+    tmpdir: Path,
+) -> None:
+    CALLBACK_EVENTS.clear()
+
+    def exit_task(_: DictConfig) -> None:
+        raise SystemExit(3)
+
+    with (
+        raises(SystemExit),
+        execution_whitelist("lerna.tests.test_hydra.LifecycleCallback"),
+        hydra_sweep_runner(
+            calling_file="lerna/tests/test_apps/simple_app/my_app.py",
+            calling_module=None,
+            config_path=None,
+            config_name=None,
+            task_function=exit_task,
+            overrides=["+hydra.callbacks.lifecycle._target_=lerna.tests.test_hydra.LifecycleCallback"],
+            temp_dir=tmpdir,
+        ),
+    ):
+        pass
+
+    assert CALLBACK_EVENTS == [
+        "multirun_start",
+        "job_start",
+        "job_end:FAILED:SystemExit",
+        "multirun_end",
+    ]
 
 
 def test_multirun_controller_resolution_and_restore(

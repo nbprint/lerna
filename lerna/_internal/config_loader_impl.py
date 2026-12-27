@@ -26,7 +26,7 @@ from lerna._internal.omegaconf_compat import _matches_deletion
 from lerna.conf import ConfigSourceInfo
 from lerna.core.config_loader import ConfigLoader
 from lerna.core.config_search_path import ConfigSearchPath
-from lerna.core.default_element import ResultDefault
+from lerna.core.default_element import ConfigDefault, ResultDefault
 from lerna.core.object_type import ObjectType
 from lerna.core.override_parser.overrides_parser import OverridesParser
 from lerna.core.override_parser.types import ListExtensionOverrideValue, ListOperationType, Override, ValueType
@@ -62,6 +62,66 @@ class ConfigLoaderImpl(ConfigLoader):
         self.config_search_path = config_search_path
         self.repository = ConfigRepository(config_search_path=config_search_path)
         self._active_repository: IConfigRepository | None = None
+
+    def get_mode(
+        self,
+        config_name: str | None,
+        overrides: list[str],
+        parsed_overrides: list[Override] | None = None,
+    ) -> Any:
+        mode: Any = None
+        mode_override_found = False
+        assert parsed_overrides is not None, "parsed_overrides must be provided"
+        for override in parsed_overrides:
+            if override.package is not None or override.key_or_group not in {
+                "hydra",
+                "hydra.mode",
+            }:
+                continue
+
+            if override.is_sweep_override():
+                raise ConfigCompositionException("Sweeping over Hydra's configuration is not supported")
+
+            value = override.value()
+            if override.key_or_group == "hydra":
+                if not isinstance(value, dict) or "mode" not in value:
+                    continue
+                value = value["mode"]
+
+            mode = value
+            mode_override_found = True
+
+        if mode_override_found:
+            try:
+                return OmegaConf.create({"mode": mode}).mode
+            except OmegaConfBaseException as e:
+                raise ConfigCompositionException("hydra.mode command-line override must be resolvable without config composition") from e
+
+        return self._get_primary_mode(config_name)
+
+    def _get_primary_mode(self, config_name: str | None) -> Any:
+        if config_name is None:
+            return None
+
+        loaded = self.repository.load_config(config_name)
+        if loaded is None:
+            return None
+
+        primary = ConfigDefault(path=config_name, primary=True)
+        primary.update_parent(parent_base_dir="", parent_package="")
+        primary.set_package_header(loaded.header["package"])
+        if primary.get_final_package() != "":
+            return None
+
+        try:
+            mode = OmegaConf.select(
+                loaded.config,
+                "hydra.mode",
+                throw_on_resolution_failure=True,
+            )
+        except OmegaConfBaseException as e:
+            raise ConfigCompositionException("hydra.mode must be resolvable from the primary config without composing its defaults list") from e
+        return mode
 
     @staticmethod
     def validate_sweep_overrides_legal(
@@ -148,6 +208,7 @@ class ConfigLoaderImpl(ConfigLoader):
         run_mode: RunMode,
         from_shell: bool = True,
         validate_sweep_overrides: bool = True,
+        parsed_overrides: list[Override] | None = None,
     ) -> DictConfig:
         return self._load_configuration(
             config_name=config_name,
@@ -156,6 +217,7 @@ class ConfigLoaderImpl(ConfigLoader):
             from_shell=from_shell,
             validate_sweep_overrides=validate_sweep_overrides,
             activate_config_repository=True,
+            parsed_overrides=parsed_overrides,
         )
 
     def load_configuration_with_provenance(
@@ -187,6 +249,7 @@ class ConfigLoaderImpl(ConfigLoader):
         validate_sweep_overrides: bool,
         activate_config_repository: bool,
         provenance_tracker: _CompositionTracker | None = None,
+        parsed_overrides: list[Override] | None = None,
     ) -> DictConfig:
         try:
             return self._load_configuration_impl(
@@ -197,6 +260,7 @@ class ConfigLoaderImpl(ConfigLoader):
                 validate_sweep_overrides=validate_sweep_overrides,
                 activate_config_repository=activate_config_repository,
                 provenance_tracker=provenance_tracker,
+                parsed_overrides=parsed_overrides,
             )
         except OmegaConfBaseException as e:
             raise ConfigCompositionException().with_traceback(sys.exc_info()[2]) from e
@@ -266,10 +330,14 @@ class ConfigLoaderImpl(ConfigLoader):
                 )
 
     def _parse_overrides_and_create_caching_repo(
-        self, config_name: str | None, overrides: list[str]
+        self,
+        config_name: str | None,
+        overrides: list[str],
+        parsed_overrides: list[Override] | None = None,
     ) -> tuple[list[Override], CachingConfigRepository]:
-        parser = OverridesParser.create()
-        parsed_overrides = parser.parse_overrides(overrides=overrides)
+        if parsed_overrides is None:
+            parser = OverridesParser.create()
+            parsed_overrides = parser.parse_overrides(overrides=overrides)
         caching_repo = CachingConfigRepository(self.repository)
         self._process_config_searchpath(config_name, parsed_overrides, caching_repo)
         return parsed_overrides, caching_repo
@@ -283,11 +351,12 @@ class ConfigLoaderImpl(ConfigLoader):
         validate_sweep_overrides: bool = True,
         activate_config_repository: bool = False,
         provenance_tracker: _CompositionTracker | None = None,
+        parsed_overrides: list[Override] | None = None,
     ) -> DictConfig:
         from lerna import __version__, version
 
         self.ensure_main_config_source_available()
-        parsed_overrides, caching_repo = self._parse_overrides_and_create_caching_repo(config_name, overrides)
+        parsed_overrides, caching_repo = self._parse_overrides_and_create_caching_repo(config_name, overrides, parsed_overrides)
 
         if validate_sweep_overrides:
             self.validate_sweep_overrides_legal(overrides=parsed_overrides, run_mode=run_mode, from_shell=from_shell)
@@ -315,7 +384,7 @@ class ConfigLoaderImpl(ConfigLoader):
         )
 
         # Set config root to struct mode.
-        # Note that this will close any dictionaries (including dicts annotated as Dict[K, V].
+        # Note that this will close any dictionaries (including dicts annotated as dict[K, V].
         # One must use + to add new fields to them.
         OmegaConf.set_struct(cfg, True)
 

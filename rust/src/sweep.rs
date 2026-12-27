@@ -1,7 +1,7 @@
 // Copyright (c) Facebook, Inc. and its affiliates. All Rights Reserved
 //! Sweep expansion for multirun configurations
 
-use crate::core::{Override, OverrideValue, ParsedElement};
+use crate::core::{Override, OverrideValue, ParsedElement, RangeCast};
 
 /// Expand sweep overrides into individual override sets.
 ///
@@ -40,11 +40,23 @@ pub fn expand_sweeps(overrides: &[Override]) -> Vec<Vec<String>> {
                 let mut choices = Vec::new();
                 let mut current = start;
                 while current < stop {
-                    if step == step.floor() && current == current.floor() {
-                        // Integer range
-                        choices.push(format!("{}={}", key, current as i64));
-                    } else {
-                        choices.push(format!("{}={}", key, current));
+                    match rs.casts.last() {
+                        Some(RangeCast::Int) => {
+                            choices.push(format!("{}={}", key, current.trunc() as i64));
+                        }
+                        Some(RangeCast::Float) => {
+                            let value = if rs.casts.contains(&RangeCast::Int) {
+                                current.trunc()
+                            } else {
+                                current
+                            };
+                            choices.push(format!("{}={:?}", key, value));
+                        }
+                        None if step == step.floor() && current == current.floor() => {
+                            // Integer range
+                            choices.push(format!("{}={}", key, current as i64));
+                        }
+                        None => choices.push(format!("{}={}", key, current)),
                     }
                     current += step;
                 }

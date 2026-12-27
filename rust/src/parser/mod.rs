@@ -3,7 +3,7 @@
 
 use crate::core::{
     ChoiceSweep, IntervalSweep, Key, ListExtension, ListOperationType, Override, OverrideType,
-    OverrideValue, ParsedElement, Quote, QuotedString, RangeSweep,
+    OverrideValue, ParsedElement, Quote, QuotedString, RangeCast, RangeSweep,
 };
 use rand::seq::SliceRandom;
 use std::sync::Arc;
@@ -1648,14 +1648,9 @@ impl OverrideParser {
                             }))
                         }
                         OverrideValue::RangeSweep(rs) => {
-                            // Convert range to choice sweep with shuffle
                             Ok(OverrideValue::RangeSweep(RangeSweep {
-                                tags: rs.tags,
-                                start: rs.start,
-                                stop: rs.stop,
-                                step: rs.step,
                                 shuffle: true,
-                                is_int: rs.is_int,
+                                ..rs
                             }))
                         }
                         _ => self.build_shuffle(args, &kwargs),
@@ -1687,10 +1682,12 @@ impl OverrideParser {
                             if reverse {
                                 cs.list.reverse();
                             }
+                            cs.shuffle = false;
                             Ok(OverrideValue::ChoiceSweep(cs))
                         }
-                        OverrideValue::RangeSweep(rs) => {
+                        OverrideValue::RangeSweep(mut rs) => {
                             // sort(range(...)) - ensure range is in the correct order
+                            rs.shuffle = false;
                             let reverse = kwargs
                                 .iter()
                                 .find(|(k, _)| k == "reverse")
@@ -1742,6 +1739,7 @@ impl OverrideParser {
                                     step: reversed_step,
                                     shuffle: false,
                                     is_int: rs.is_int,
+                                    casts: rs.casts,
                                 }))
                             } else {
                                 // Already in correct order
@@ -1844,25 +1842,16 @@ impl OverrideParser {
                                 tags: cs.tags,
                             }))
                         }
-                        OverrideValue::RangeSweep(rs) => {
-                            // For range sweeps, we need to apply cast appropriately
+                        OverrideValue::RangeSweep(mut rs) => {
+                            // The cast applies to each generated value, so the bounds and step stay as written
                             match name {
                                 "int" => {
-                                    Ok(OverrideValue::RangeSweep(RangeSweep {
-                                        tags: rs.tags,
-                                        start: rs.start.map(|s| s.floor()),
-                                        stop: rs.stop.map(|s| s.floor()),
-                                        step: rs.step.floor(),
-                                        shuffle: rs.shuffle,
-                                        is_int: true,
-                                    }))
+                                    rs.casts.push(RangeCast::Int);
+                                    Ok(OverrideValue::RangeSweep(rs))
                                 }
                                 "float" => {
-                                    // float(range(...)) returns the range with is_int=false
-                                    Ok(OverrideValue::RangeSweep(RangeSweep {
-                                        is_int: false,
-                                        ..rs
-                                    }))
+                                    rs.casts.push(RangeCast::Float);
+                                    Ok(OverrideValue::RangeSweep(rs))
                                 }
                                 _ => {
                                     Err(ParseError {
@@ -2086,6 +2075,7 @@ impl OverrideParser {
             step,
             shuffle: false,
             is_int,
+            casts: Vec::new(),
         }))
     }
 

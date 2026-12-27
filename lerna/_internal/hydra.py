@@ -6,7 +6,7 @@ import sys
 from argparse import ArgumentParser
 from collections import defaultdict
 from collections.abc import Callable, Sequence
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from omegaconf import MISSING, Container, DictConfig, ListConfig, OmegaConf, flag_override
 from omegaconf.errors import InterpolationToMissingValueError
@@ -21,11 +21,13 @@ from lerna.core.utils import (
     JobReturn,
     JobRuntime,
     JobStatus,
+    _take_job_return_handoff,
     configure_log,
     run_job,
     setup_globals,
     simple_stdout_log_config,
 )
+from lerna.errors import ConfigCompositionException
 from lerna.plugins.completion_plugin import CompletionPlugin
 from lerna.plugins.config_source import ConfigSource
 from lerna.plugins.launcher import Launcher
@@ -37,6 +39,9 @@ from ..core.default_element import DefaultsTreeNode, InputDefault
 from .callbacks import Callbacks
 from .config_loader_impl import ConfigLoaderImpl
 from .utils import create_automatic_config_search_path
+
+if TYPE_CHECKING:
+    from lerna.core.override_parser.types import Override
 
 log: logging.Logger | None = None
 
@@ -117,19 +122,19 @@ class Hydra:
         self,
         config_name: str | None,
         overrides: list[str],
-    ) -> Any:
-        try:
-            cfg = self.compose_config(
-                config_name=config_name,
-                overrides=overrides,
-                with_log_configuration=False,
-                run_mode=RunMode.MULTIRUN,
-                validate_sweep_overrides=False,
-                run_callback=False,
-            )
-            return cfg.hydra.mode
-        except Exception:  # noqa: BLE001
+        parsed_overrides: list["Override"] | None = None,
+    ) -> RunMode | None:
+        if type(self.config_loader) is ConfigLoaderImpl:
+            mode = self.config_loader.get_mode(config_name, overrides, parsed_overrides)
+        else:
+            mode = self.config_loader.get_mode(config_name, overrides)
+        if mode is None:
             return None
+        if isinstance(mode, RunMode):
+            return mode
+        if isinstance(mode, str) and mode in RunMode.__members__:
+            return RunMode[mode]
+        raise ConfigCompositionException(f"Invalid hydra.mode {mode!r}; expected RUN or MULTIRUN")
 
     def run(
         self,
@@ -137,6 +142,7 @@ class Hydra:
         task_function: TaskFunction,
         overrides: list[str],
         with_log_configuration: bool = True,
+        parsed_overrides: list["Override"] | None = None,
     ) -> JobReturn:
         cfg = self.compose_config(
             config_name=config_name,
@@ -144,16 +150,19 @@ class Hydra:
             with_log_configuration=with_log_configuration,
             run_mode=RunMode.RUN,
             activate_config_repository=True,
+            parsed_overrides=parsed_overrides,
         )
         if cfg.hydra.mode is None:
             cfg.hydra.mode = RunMode.RUN
-        else:
-            assert cfg.hydra.mode == RunMode.RUN
+        elif cfg.hydra.mode != RunMode.RUN:
+            raise ConfigCompositionException(
+                "hydra.mode changed during config composition; set it directly in the primary config or on the command line"
+            )
 
         callbacks = Callbacks(cfg)
-        callbacks.on_run_start(config=cfg, config_name=config_name)
-
+        ret = JobReturn()
         try:
+            callbacks.on_run_start(config=cfg, config_name=config_name)
             ret = run_job(
                 hydra_context=HydraContext(
                     config_loader=self.config_loader,
@@ -166,15 +175,16 @@ class Hydra:
                 job_subdir_key=None,
                 configure_logging=with_log_configuration,
             )
-        except KeyboardInterrupt as e:
-            job_return = getattr(e, "job_return", None)
-            if not isinstance(job_return, JobReturn):
-                job_return = JobReturn()
-                job_return.status = JobStatus.FAILED
-                job_return.return_value = e
-            callbacks.on_run_end(config=cfg, config_name=config_name, job_return=job_return)
+        except BaseException as e:
+            handed_off = _take_job_return_handoff(e)
+            if handed_off is not None:
+                ret = handed_off
+            else:
+                ret.status = JobStatus.FAILED
+                ret.return_value = e
             raise
-        callbacks.on_run_end(config=cfg, config_name=config_name, job_return=ret)
+        finally:
+            callbacks.on_run_end(config=cfg, config_name=config_name, job_return=ret)
 
         # access the result to trigger an exception in case the job failed.
         _ = ret.return_value
@@ -187,6 +197,7 @@ class Hydra:
         task_function: TaskFunction,
         overrides: list[str],
         with_log_configuration: bool = True,
+        parsed_overrides: list["Override"] | None = None,
     ) -> Any:
         cfg = self.compose_config(
             config_name=config_name,
@@ -194,7 +205,14 @@ class Hydra:
             with_log_configuration=with_log_configuration,
             run_mode=RunMode.MULTIRUN,
             activate_config_repository=True,
+            parsed_overrides=parsed_overrides,
         )
+        if cfg.hydra.mode is None:
+            cfg.hydra.mode = RunMode.MULTIRUN
+        elif cfg.hydra.mode != RunMode.MULTIRUN:
+            raise ConfigCompositionException(
+                "hydra.mode changed during config composition; set it directly in the primary config or on the command line"
+            )
 
         # Install the composed controller config so controller-side components
         # (callbacks, sweeper, launcher) can resolve ${hydra:...} interpolations
@@ -204,28 +222,25 @@ class Hydra:
         HydraConfig.instance().set_config(cfg)
         try:
             callbacks = Callbacks(cfg)
-            callbacks.on_multirun_start(config=cfg, config_name=config_name)
-
-            sweeper = Plugins.instance().instantiate_sweeper(
-                config=cfg,
-                hydra_context=HydraContext(
-                    config_loader=self.config_loader,
-                    callbacks=callbacks,
-                    execution_whitelist=_get_active_execution_whitelist(),
-                ),
-                task_function=task_function,
-            )
-            task_overrides = OmegaConf.to_container(cfg.hydra.overrides.task, resolve=False)
-            assert isinstance(task_overrides, list)
             try:
-                ret = sweeper.sweep(arguments=task_overrides)
-            except KeyboardInterrupt:
+                callbacks.on_multirun_start(config=cfg, config_name=config_name)
+
+                sweeper = Plugins.instance().instantiate_sweeper(
+                    config=cfg,
+                    hydra_context=HydraContext(
+                        config_loader=self.config_loader,
+                        callbacks=callbacks,
+                        execution_whitelist=_get_active_execution_whitelist(),
+                    ),
+                    task_function=task_function,
+                )
+                task_overrides = OmegaConf.to_container(cfg.hydra.overrides.task, resolve=False)
+                assert isinstance(task_overrides, list)
+                return sweeper.sweep(arguments=task_overrides)
+            finally:
                 callbacks.on_multirun_end(config=cfg, config_name=config_name)
-                raise
-            callbacks.on_multirun_end(config=cfg, config_name=config_name)
         finally:
             HydraConfig.instance().cfg = orig_hydra_cfg
-        return ret
 
     @staticmethod
     def get_sanitized_hydra_cfg(src_cfg: DictConfig) -> DictConfig:
@@ -626,6 +641,7 @@ class Hydra:
         validate_sweep_overrides: bool = True,
         run_callback: bool = True,
         activate_config_repository: bool = False,
+        parsed_overrides: list["Override"] | None = None,
     ) -> DictConfig:
         """
         :param config_name:
@@ -636,6 +652,7 @@ class Hydra:
         :param validate_sweep_overrides: True if sweep overrides should be validated
         :param run_callback: True if the on_compose_config callback should be called, generally should always
                              be True except for internal use cases
+        :param parsed_overrides: Parsed CLI overrides to reuse during composition
         :return:
         """
 
@@ -646,6 +663,7 @@ class Hydra:
                 run_mode=run_mode,
                 from_shell=from_shell,
                 validate_sweep_overrides=validate_sweep_overrides,
+                parsed_overrides=parsed_overrides,
             )
         else:
             cfg = self.config_loader.load_configuration(
