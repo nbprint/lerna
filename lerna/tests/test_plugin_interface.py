@@ -8,6 +8,7 @@ from omegaconf import OmegaConf
 from pytest import MonkeyPatch, mark, raises, warns
 
 from lerna.core.config_search_path import ConfigSearchPath
+from lerna.core.config_store import ConfigStore
 from lerna.core.plugins import Plugins
 from lerna.plugins.launcher import Launcher
 from lerna.plugins.plugin import Plugin
@@ -69,6 +70,30 @@ def test_register_bad_plugin() -> None:
 
     with raises(ValueError, match="Not a valid Hydra Plugin"):
         Plugins.instance().register(NotAPlugin)  # type: ignore
+
+
+def test_discovery_preserves_imported_plugin_and_config(
+    hydra_restore_singletons: Any,
+) -> None:
+    module = importlib.import_module("lerna._internal.core_plugins.basic_launcher")
+    launcher = module.BasicLauncher
+    cs = ConfigStore.instance()
+    cs.store(
+        group="hydra/launcher",
+        name="basic",
+        node={"custom": True},
+        provider="test",
+        replace=True,
+    )
+
+    plugins = Plugins.instance()
+    plugins._initialize()
+
+    assert module.BasicLauncher is launcher
+    assert launcher in plugins.discover(Launcher)
+    config = cs.load("hydra/launcher/basic.yaml")
+    assert config.node == {"custom": True}
+    assert config.provider == "test"
 
 
 class ExternalLauncher(Launcher):

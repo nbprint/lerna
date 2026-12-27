@@ -234,10 +234,28 @@ impl OverrideParser {
             package = Some(pkg);
         }
 
-        // Parse the key itself (can include dots, slashes, and brackets)
+        if package.is_none() {
+            if let Some(len) = self.value_path_len() {
+                let key: String = self.input[self.pos..self.pos + len].iter().collect();
+                self.pos += len;
+                if !matches!(self.peek(), None | Some('=')) {
+                    return Err(ParseError {
+                        message: "Expected '=' after key".to_string(),
+                        position: self.pos,
+                    });
+                }
+                return Ok(Key {
+                    key_or_group: key,
+                    package: None,
+                    is_value_path: true,
+                });
+            }
+        }
+
+        // Parse the key itself (can include dots and slashes)
         // For group overrides: group1/group2@package=value
         while let Some(c) = self.peek() {
-            if c.is_alphanumeric() || c == '_' || c == '.' || c == '/' || c == '[' || c == ']' {
+            if c.is_alphanumeric() || c == '_' || c == '.' || c == '/' {
                 key.push(c);
                 self.advance();
             } else if c == '@' && package.is_none() {
@@ -261,7 +279,99 @@ impl OverrideParser {
         Ok(Key {
             key_or_group: key,
             package,
+            is_value_path: false,
         })
+    }
+
+    /// Length of the value path at the current position, if there is one.
+    ///
+    /// A value path is a dot path that has a bracket segment or an escaped character
+    /// (`\.`, `\[`, `\]` or `\=`): `items[0]`, `a.b[key].c[-1]`, `obj.a\.b`.
+    fn value_path_len(&self) -> Option<usize> {
+        let s = &self.input[self.pos..];
+        // End of the run of key characters and escapes at `i`, and whether it has an escape
+        let run = |i: usize| -> (usize, bool) {
+            let mut end = i;
+            let mut escaped = false;
+            loop {
+                match s.get(end) {
+                    Some(c) if c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '$') => {
+                        end += 1
+                    }
+                    Some('\\') if matches!(s.get(end + 1), Some('.' | '[' | ']' | '=')) => {
+                        end += 2;
+                        escaped = true;
+                    }
+                    _ => return (end, escaped),
+                }
+            }
+        };
+        let is_index = |digits: &[char]| -> bool {
+            match digits {
+                ['0'] => true,
+                [first, rest @ ..] if first.is_ascii_digit() && *first != '0' => {
+                    let mut previous = '0';
+                    rest.iter().all(|c| {
+                        let valid = c.is_ascii_digit() || (*c == '_' && previous != '_');
+                        previous = *c;
+                        valid
+                    }) && previous != '_'
+                }
+                _ => false,
+            }
+        };
+        // A segment is a name, an unsigned integer, or any run that has an escape
+        let segment = |i: usize| -> Option<(usize, bool)> {
+            let (end, escaped) = run(i);
+            let first = s.get(i)?;
+            let valid = escaped
+                || (end > i
+                    && (first.is_ascii_alphabetic()
+                        || matches!(first, '_' | '$')
+                        || is_index(&s[i..end])));
+            valid.then_some((end, escaped))
+        };
+        let bracket = |i: usize| -> Option<usize> {
+            if s.get(i) != Some(&'[') {
+                return None;
+            }
+            let (end, _) = run(i + 1);
+            (end > i + 1 && s.get(end) == Some(&']')).then_some(end + 1)
+        };
+
+        // The path up to its first bracket or escaped segment
+        let mut start = 0;
+        let mut end;
+        loop {
+            let (segment_end, escaped) = segment(start)?;
+            end = segment_end;
+            if escaped {
+                break;
+            }
+            match s.get(end) {
+                Some('.') => start = end + 1,
+                Some('[') => {
+                    // A lone integer cannot be followed by a bracket
+                    if start == 0 && s[0].is_ascii_digit() {
+                        return None;
+                    }
+                    end = bracket(end)?;
+                    break;
+                }
+                _ => return None,
+            }
+        }
+        loop {
+            let next = match s.get(end) {
+                Some('[') => bracket(end),
+                Some('.') => segment(end + 1).map(|(end, _)| end),
+                _ => None,
+            };
+            match next {
+                Some(next) => end = next,
+                None => return Some(end),
+            }
+        }
     }
 
     fn parse_package_name(&mut self) -> ParseResult<String> {
@@ -3221,6 +3331,53 @@ mod tests {
             assert_eq!(qs.quote, Quote::Single);
         } else {
             panic!("Expected quoted string");
+        }
+    }
+
+    #[test]
+    fn test_parse_bracket_path_key() {
+        for key in [
+            "items[0]",
+            "items[-1]",
+            "obj[20s_labels]",
+            "a.b-c[k].d.0[1_0]",
+            "$a[$b]",
+            r"a\.b",
+            r"0.20s\=x",
+            r"obj[a\]b].c\[0\]",
+        ] {
+            let result = OverrideParser::parse(&format!("{key}=1")).unwrap();
+            assert_eq!(result.key.key_or_group, key);
+            assert!(result.key.is_value_path);
+        }
+        let result = OverrideParser::parse("~items[0]").unwrap();
+        assert!(result.key.is_value_path);
+        assert!(!OverrideParser::parse("a.0=1").unwrap().key.is_value_path);
+    }
+
+    #[test]
+    fn test_reject_invalid_bracket_path_key() {
+        for key in [
+            "items[0",
+            "items[]",
+            "items[0]junk",
+            "[0]",
+            "0[1]",
+            "items[0]@pkg",
+            "group@items[0]",
+            "group/items[0]",
+            "@pkg:items[0]",
+            "obj[a.b]",
+            "obj['a']",
+            "obj[a][b",
+            "obj[a]..b",
+            r"a\b",
+            r"a\.b/c",
+            r"a\.b@pkg",
+            "a.01[0]",
+            "a.1_[0]",
+        ] {
+            assert!(OverrideParser::parse(&format!("{key}=x")).is_err(), "{key}");
         }
     }
 

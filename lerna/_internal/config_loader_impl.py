@@ -9,12 +9,14 @@ from textwrap import dedent
 from typing import Any, NoReturn
 
 from omegaconf import Container, DictConfig, ListConfig, OmegaConf, flag_override, open_dict
+from omegaconf._utils import _get_value, split_key
 from omegaconf.errors import (
     ConfigAttributeError,
     ConfigKeyError,
     MissingMandatoryValue,
     OmegaConfBaseException,
 )
+from omegaconf.omegaconf import _select_one
 
 from lerna._internal.config_repository import (
     CachingConfigRepository,
@@ -29,7 +31,7 @@ from lerna.core.config_search_path import ConfigSearchPath
 from lerna.core.default_element import ConfigDefault, ResultDefault
 from lerna.core.object_type import ObjectType
 from lerna.core.override_parser.overrides_parser import OverridesParser
-from lerna.core.override_parser.types import ListExtensionOverrideValue, ListOperationType, Override, ValueType
+from lerna.core.override_parser.types import ListExtensionOverrideValue, ListOperationType, Override, OverrideType, ValueType
 from lerna.core.utils import JobRuntime
 from lerna.errors import ConfigCompositionException, MissingConfigException
 from lerna.plugins.config_source import ConfigLoadError, ConfigResult, ConfigSource
@@ -73,17 +75,18 @@ class ConfigLoaderImpl(ConfigLoader):
         mode_override_found = False
         assert parsed_overrides is not None, "parsed_overrides must be provided"
         for override in parsed_overrides:
-            if override.package is not None or override.key_or_group not in {
-                "hydra",
-                "hydra.mode",
-            }:
+            key = split_key(override.key_or_group)
+            if override.package is not None or key not in (
+                ["hydra"],
+                ["hydra", "mode"],
+            ):
                 continue
 
             if override.is_sweep_override():
                 raise ConfigCompositionException("Sweeping over Hydra's configuration is not supported")
 
             value = override.value()
-            if override.key_or_group == "hydra":
+            if key == ["hydra"]:
                 if not isinstance(value, dict) or "mode" not in value:
                     continue
                 value = value["mode"]
@@ -285,7 +288,11 @@ class ConfigLoaderImpl(ConfigLoader):
             raise ConfigCompositionException(f"primary config '{config_name}' must be a DictConfig, got {type(primary_config).__name__}")
 
         def is_searchpath_override(v: Override) -> bool:
-            return v.get_key_element() == "hydra.searchpath"
+            return (
+                v.type in (OverrideType.CHANGE, OverrideType.EXTEND_LIST)
+                and v.package is None
+                and split_key(v.key_or_group) == ["hydra", "searchpath"]
+            )
 
         override = None
         for v in parsed_overrides:
@@ -565,49 +572,29 @@ class ConfigLoaderImpl(ConfigLoader):
             provenance_state = provenance_tracker.before_override(override, cfg) if provenance_tracker is not None else None
             try:
                 if override.is_delete():
-                    config_val_not_found = object()
-                    config_val_missing = object()
-                    last_dot = key.rfind(".")
-                    parent: Container = cfg
-                    parent_missing = False
-                    if last_dot != -1:
-                        selected_parent = OmegaConf.select(
-                            cfg,
-                            key[0:last_dot],
-                            default=config_val_not_found,
-                            throw_on_missing=False,
-                        )
-                        if isinstance(selected_parent, Container):
-                            parent = selected_parent
-                        else:
-                            parent_missing = True
-
                     try:
-                        config_val = OmegaConf.select(
-                            cfg,
+                        parent, node_key, node = cfg._select_impl(
                             key,
-                            default=config_val_not_found,
-                            throw_on_missing=True,
+                            throw_on_missing=False,
+                            throw_on_resolution_failure=True,
                         )
-                    except MissingMandatoryValue:
-                        config_val = config_val_missing
+                    except TypeError:
+                        # A scalar parent or non-integer list index cannot
+                        # contain the target (ConfigTypeError is a TypeError).
+                        parent, node_key, node = None, None, None
 
-                    if parent_missing or config_val is config_val_not_found:
+                    if parent is None or node is None:
                         raise ConfigCompositionException(f"Could not delete from config. '{override.key_or_group}' does not exist.")
-                    config_val_for_match = "???" if config_val is config_val_missing else config_val
+                    config_val_for_match = "???" if node._is_missing() else _get_value(node)
                     if override.value_type is not None and not _matches_deletion(config_val_for_match, value):
                         raise ConfigCompositionException(
                             f"Could not delete from config. The value of '{override.key_or_group}' is {config_val_for_match} and not {value}."
                         )
 
                     with open_dict(cfg):
-                        if last_dot == -1:
-                            del cfg[key]
-                        else:
-                            node_key: str | int = key[last_dot + 1 :]
-                            if isinstance(parent, ListConfig):
-                                node_key = int(node_key)
-                            del parent[node_key]
+                        assert node_key is not None
+                        _, delete_key = _select_one(parent, node_key, throw_on_missing=False)
+                        del parent[delete_key]
 
                 elif override.is_add():
                     if OmegaConf.select(cfg, key, throw_on_missing=False) is None or isinstance(value, (dict, list)):

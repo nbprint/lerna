@@ -115,6 +115,8 @@ pub struct Key {
     pub key_or_group: String,
     /// Package prefix (e.g., "pkg" in "@pkg:db")
     pub package: Option<String>,
+    /// True for a bracket path such as "items[0]", which cannot select a config group
+    pub is_value_path: bool,
 }
 
 impl Key {
@@ -123,6 +125,7 @@ impl Key {
         Self {
             key_or_group,
             package: None,
+            is_value_path: false,
         }
     }
 
@@ -131,6 +134,7 @@ impl Key {
         Self {
             key_or_group,
             package: Some(package),
+            is_value_path: false,
         }
     }
 

@@ -11,6 +11,7 @@ precedence over hydra-core's fixtures (if hydra-core is installed).
 
 import copy
 
+from lerna.core.plugins import Plugins
 from lerna.core.singleton import Singleton
 
 # Explicitly import lerna's fixtures to override hydra-core's fixtures
@@ -20,6 +21,10 @@ from lerna.extra.pytest_plugin import (  # noqa: F401
     hydra_sweep_runner,
     hydra_task_runner,
 )
+
+# Plugin modules store their configs when they are first imported, and discovery does
+# not run them again, so discover the plugins before taking the snapshots.
+Plugins.instance()
 
 # Store the initial state BEFORE importing structured configs
 _initial_state_without_structured = copy.deepcopy(Singleton.get_state())
