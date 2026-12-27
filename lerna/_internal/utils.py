@@ -12,9 +12,6 @@ from pathlib import Path
 from types import TracebackType
 from typing import TYPE_CHECKING, Any, cast
 
-from omegaconf import OmegaConf
-from omegaconf.errors import OmegaConfBaseException
-
 from lerna._internal.config_search_path_impl import ConfigSearchPathImpl
 from lerna.core.config_search_path import ConfigSearchPath, SearchPathQuery
 from lerna.core.utils import JobStatus, _create_synthetic_frame, _exception_group_members, get_valid_filename, validate_config_path
@@ -23,6 +20,7 @@ from lerna.errors import (
     InstantiationException,
     SearchPathException,
 )
+from lerna.omegaconf import OmegaConf, OmegaConfBaseException
 from lerna.types import RunMode, TaskFunction
 
 if TYPE_CHECKING:

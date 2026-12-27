@@ -7,7 +7,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from omegaconf import DictConfig, open_dict, read_write
+from lerna.omegaconf import DictConfig, open_dict, read_write
 
 from . import version
 from ._internal.execution_policy import ExecutionWhitelist, execution_whitelist as execution_whitelist_context

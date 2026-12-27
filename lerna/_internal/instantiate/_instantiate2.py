@@ -13,19 +13,6 @@ from typing import (
     cast,
 )
 
-from omegaconf import (
-    AnyNode,
-    Container,
-    DictConfig,
-    Node,
-    OmegaConf,
-    SCMode,
-    _impl,
-    flag_override,
-)
-from omegaconf._utils import is_structured_config
-from omegaconf.errors import InterpolationResolutionError
-
 from lerna._internal.deprecation_warning import deprecation_warning
 from lerna._internal.execution_policy import (
     UNSAFE_DISABLE_EXECUTION_CHECKS,
@@ -50,13 +37,21 @@ from lerna._internal.execution_policy import (
 from lerna._internal.omegaconf_compat import _is_missing_value
 from lerna._internal.utils import _locate
 from lerna.errors import InstantiationException
+from lerna.omegaconf import (
+    AnyNode,
+    Container,
+    DictConfig,
+    InterpolationResolutionError,
+    Node,
+    OmegaConf,
+    SCMode,
+    _impl,
+    _schema_validation,
+    _validate,
+    flag_override,
+    is_structured_config,
+)
 from lerna.types import ConvertMode
-
-try:
-    from omegaconf._validation_context import _schema_validation  # ty: ignore[import-not-found]
-    from omegaconf.experimental import _validate  # ty: ignore[import-not-found]
-except ImportError:
-    _schema_validation = _validate = None
 
 # OmegaConf 2.4 adds tuple configurations (TupleConfig) along with is_sequence()
 # and is_tuple(). Lerna supports OmegaConf 2.2/2.3 as well, where sequences are

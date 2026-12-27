@@ -19,11 +19,10 @@ from textwrap import dedent
 from types import FrameType, FunctionType, TracebackType
 from typing import Any, cast
 
-from omegaconf import DictConfig, OmegaConf, open_dict, read_write
-
 from lerna._internal.omegaconf_compat import _register_resolver
 from lerna.core.hydra_config import HydraConfig
 from lerna.core.singleton import Singleton
+from lerna.omegaconf import DictConfig, OmegaConf, open_dict, read_write
 from lerna.types import HydraContext, TaskFunction
 
 try:

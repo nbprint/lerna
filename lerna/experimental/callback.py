@@ -2,9 +2,8 @@
 import logging
 from typing import Any
 
-from omegaconf import DictConfig
-
 from lerna.core.utils import JobReturn
+from lerna.omegaconf import DictConfig
 from lerna.types import TaskFunction
 
 logger = logging.getLogger(__name__)

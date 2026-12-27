@@ -3,7 +3,7 @@ import inspect
 import re
 from typing import Any, Union
 
-from omegaconf._utils import is_dict_annotation, is_list_annotation
+from lerna.omegaconf import is_dict_annotation, is_list_annotation
 
 # All characters that must be escaped (must match the ESC grammar lexer token).
 _ESC = "\\()[]{}:=, \t"

@@ -11,17 +11,16 @@ import sys
 from abc import abstractmethod
 from typing import Any
 
-from omegaconf import (
+from lerna.core.config_loader import ConfigLoader
+from lerna.core.object_type import ObjectType
+from lerna.errors import ConfigCompositionException
+from lerna.omegaconf import (
     Container,
     DictConfig,
     ListConfig,
     MissingMandatoryValue,
     OmegaConf,
 )
-
-from lerna.core.config_loader import ConfigLoader
-from lerna.core.object_type import ObjectType
-from lerna.errors import ConfigCompositionException
 from lerna.plugins.plugin import Plugin
 from lerna.types import RunMode
 

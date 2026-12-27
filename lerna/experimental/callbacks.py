@@ -6,13 +6,12 @@ import pickle
 from pathlib import Path
 from typing import Any
 
-from omegaconf import DictConfig, OmegaConf, flag_override
-
 from lerna._internal.deprecation_warning import deprecation_warning
 from lerna.core.global_hydra import GlobalHydra
 from lerna.core.utils import JobReturn
 from lerna.errors import Hydra15MigrationWarning
 from lerna.experimental.callback import Callback
+from lerna.omegaconf import DictConfig, OmegaConf, flag_override
 from lerna.types import RunMode
 
 

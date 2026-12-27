@@ -283,7 +283,7 @@ impl PyOmegaConf {
             ));
         }
         let keys: Vec<String> = match keys.cast::<PyString>() {
-            Ok(key) => vec![key.to_string()],
+            Ok(key) => vec![key.to_cow()?.into_owned()],
             Err(_) => keys
                 .try_iter()?
                 .map(|key| Ok(key_of(&key?)?.0))

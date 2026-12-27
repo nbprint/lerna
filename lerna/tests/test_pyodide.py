@@ -1,11 +1,10 @@
 # Copyright (c) Lerna Contributors. All Rights Reserved
 from pathlib import Path
 
-from omegaconf import OmegaConf
-
 import lerna.lerna as rs
 from lerna import compose, initialize, initialize_config_dir
 from lerna.core.override_parser.overrides_parser import OverridesParser
+from lerna.omegaconf import OmegaConf
 from lerna.utils import instantiate
 
 

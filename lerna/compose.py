@@ -1,8 +1,7 @@
 # Copyright (c) Facebook, Inc. and its affiliates. All Rights Reserved
 
-from omegaconf import DictConfig, OmegaConf, open_dict
-
 from lerna.core.global_hydra import GlobalHydra
+from lerna.omegaconf import DictConfig, OmegaConf, open_dict
 from lerna.provenance import CompositionResult
 from lerna.types import RunMode
 

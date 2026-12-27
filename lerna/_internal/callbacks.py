@@ -2,9 +2,8 @@
 import warnings
 from typing import TYPE_CHECKING, Any
 
-from omegaconf import DictConfig, OmegaConf
-
 from lerna.core.singleton import Singleton
+from lerna.omegaconf import DictConfig, OmegaConf
 from lerna.types import TaskFunction
 
 if TYPE_CHECKING:

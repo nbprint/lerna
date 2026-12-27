@@ -4,8 +4,6 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from omegaconf import DictConfig, open_dict
-
 from lerna.core.config_store import ConfigStore
 from lerna.core.utils import (
     JobReturn,
@@ -14,6 +12,7 @@ from lerna.core.utils import (
     run_job,
     setup_globals,
 )
+from lerna.omegaconf import DictConfig, open_dict
 from lerna.plugins.launcher import Launcher
 from lerna.types import HydraContext, TaskFunction
 

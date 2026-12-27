@@ -12,12 +12,11 @@ from importlib.metadata import entry_points
 from timeit import default_timer as timer
 from typing import Any
 
-from omegaconf import DictConfig
-
 from lerna._internal.core_plugins.pkg_helper import find_package_dir
 from lerna._internal.execution_policy import _trusted_internal_target
 from lerna._internal.sources_registry import SourcesRegistry
 from lerna.core.singleton import Singleton
+from lerna.omegaconf import DictConfig
 from lerna.plugins.completion_plugin import CompletionPlugin
 from lerna.plugins.config_source import ConfigSource
 from lerna.plugins.launcher import Launcher

@@ -32,7 +32,7 @@ classifiers = [
 ]
 
 dependencies = [
-    "omegaconf>=2.2.3,<3",
+    "omegaconf>=2.2.3,<3; sys_platform != 'emscripten'",
 ]
 
 [project.optional-dependencies]

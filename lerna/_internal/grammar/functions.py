@@ -4,11 +4,10 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
-from omegaconf._utils import type_str
-
 from lerna._internal.grammar.utils import is_type_matching
 from lerna.core.override_parser.types import QuotedString
 from lerna.errors import HydraException
+from lerna.omegaconf import type_str
 
 
 @dataclass

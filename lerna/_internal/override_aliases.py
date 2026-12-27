@@ -3,10 +3,9 @@
 import re
 from dataclasses import dataclass, field
 
-from omegaconf import DictConfig, OmegaConf
-
 from lerna.core.override_parser.overrides_parser import OverridesParser
 from lerna.errors import ConfigCompositionException, HydraException
+from lerna.omegaconf import DictConfig, OmegaConf
 
 
 def split_override(override: str) -> tuple[str, str, str]:

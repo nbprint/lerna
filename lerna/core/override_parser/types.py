@@ -9,13 +9,11 @@ from enum import Enum
 from random import shuffle
 from typing import Any, cast
 
-from omegaconf import OmegaConf
-from omegaconf._utils import is_structured_config, split_key
-
 from lerna._internal.grammar.utils import _ESC_QUOTED_STR, escape_special_characters
 from lerna.core.config_loader import ConfigLoader
 from lerna.core.object_type import ObjectType
 from lerna.errors import HydraException
+from lerna.omegaconf import OmegaConf, is_structured_config, split_key
 
 try:
     import lerna.lerna as _rs
