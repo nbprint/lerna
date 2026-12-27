@@ -90,11 +90,6 @@ class InputDefault:
         self.parent_base_dir = parent_base_dir
         self.parent_package = parent_package
 
-        if self.package is not None and "_group_" in self.package:
-            pkg = self.package
-            resolved = pkg.replace("_group_", self.get_default_package())
-            self.package = f"_global_.{resolved}"
-
     def is_optional(self) -> bool:
         raise NotImplementedError()
 
@@ -179,6 +174,13 @@ class InputDefault:
 
         if package is None:
             package = self._relative_group_path().replace("/", ".")
+        elif self.package is not None:
+            keyword, _, suffix = package.partition(".")
+            if keyword == "_group_":
+                resolved = self.get_default_package()
+                if suffix:
+                    resolved = f"{resolved}.{suffix}" if resolved else suffix
+                package = f"_global_.{resolved}"
 
         if parent_package == "":
             ret = package
