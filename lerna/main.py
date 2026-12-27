@@ -75,13 +75,17 @@ def main(
                     args_parser = get_args_parser()
                     args = args_parser.parse_intermixed_args()
 
+                    # Lerna still reruns from a config pickle when given a file.
+                    pickle_rerun = args.experimental_rerun is not None and Path(args.experimental_rerun).is_file()
+
                     # Merge decorator overrides with CLI overrides (CLI takes precedence)
                     # This implements Hydra issue #2459
-                    if overrides:
+                    # A rerun from an output directory already has them in its saved overrides.
+                    if overrides and (args.experimental_rerun is None or pickle_rerun):
                         # Decorator overrides come first, CLI overrides can override them
                         args.overrides = list(overrides) + args.overrides
 
-                    if args.experimental_rerun is not None:
+                    if pickle_rerun:
                         cfg = _get_rerun_conf(args.experimental_rerun, args.overrides)
                         task_function(cfg)
                         _flush_loggers()

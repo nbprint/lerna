@@ -6,7 +6,6 @@ from omegaconf import DictConfig
 
 import lerna
 from lerna.core.hydra_config import HydraConfig
-from lerna.utils import execution_whitelist
 
 log = logging.getLogger(__name__)
 
@@ -18,5 +17,4 @@ def my_app(cfg: DictConfig) -> None:
 
 
 if __name__ == "__main__":
-    with execution_whitelist("lerna.experimental.callbacks.PickleJobInfoCallback"):
-        my_app()
+    my_app()
