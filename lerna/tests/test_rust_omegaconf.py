@@ -5,12 +5,18 @@ These tests verify that the Rust OmegaConf bindings work correctly.
 Tests are adapted from omry/omegaconf test suite.
 """
 
+import enum
+import pathlib
+import typing
+import warnings
+from dataclasses import dataclass, field, fields, is_dataclass, make_dataclass
 from typing import Any
 
+import attr
 import pytest
 
 # Import from the Rust module
-from lerna.lerna import DictConfig, ListConfig, OmegaConf
+from lerna.lerna import DictConfig, ListConfig, OmegaConf, omegaconf as rust_omegaconf
 
 
 class TestDictConfigBasic:
@@ -520,6 +526,284 @@ class TestVanillaOmegaConf:
         cfg = OmegaConf.create({"a": 1, "b": "${a}"})
         vanilla = omegaconf.OmegaConf.create(OmegaConf.to_container(cfg))
         assert vanilla.b == 1
+
+
+class Color(enum.Enum):
+    RED = 1
+    GREEN = 2
+
+
+@dataclass
+class User:
+    name: str = "???"
+    age: int = 7
+    color: Color = Color.RED
+
+
+@dataclass
+class Admin(User):
+    level: int = 3
+
+
+@dataclass
+class Unrelated:
+    name: str = "x"
+
+
+@dataclass
+class Team:
+    owner: User = field(default_factory=User)
+    backup: User | None = None
+    members: dict[str, User] = field(default_factory=dict)
+    queue: list[User] = field(default_factory=list)
+    tags: list[str] = field(default_factory=lambda: ["a"])
+    pair: tuple[int, int] = (1, 2)
+    home: pathlib.Path = pathlib.Path("/tmp/x")
+    anything: Any = None
+
+
+@dataclass(frozen=True)
+class Frozen:
+    x: int = 1
+
+
+@dataclass
+class Node:
+    value: int = 0
+    next: "Node | None" = None
+
+
+@attr.s(auto_attribs=True)
+class AttrUser:
+    name: str = "attr"
+    age: int = 3
+
+
+def _structured_cases() -> list:
+    def set_item(cls: type, key: str, value: Any) -> Any:
+        def run(api: Any) -> Any:
+            cfg = api.OmegaConf.structured(cls)
+            cfg[key] = value
+            return api.OmegaConf.to_container(cfg)[key]
+
+        return run
+
+    def merge(*parts: Any) -> Any:
+        def run(api: Any) -> Any:
+            cfg = api.OmegaConf.merge(*parts)
+            return api.OmegaConf.get_type(cfg).__name__, api.OmegaConf.to_container(cfg)
+
+        return run
+
+    def to_object(cls: type, extra: Any) -> Any:
+        return lambda api: api.OmegaConf.to_object(api.OmegaConf.merge(cls, extra))
+
+    def modes(api: Any) -> Any:
+        cfg = api.OmegaConf.merge(Team, {"owner": {"name": "o"}})
+        out = []
+        for mode in ("DICT", "DICT_CONFIG", "INSTANTIATE"):
+            got = api.OmegaConf.to_container(cfg, structured_config_mode=api.SCMode[mode])
+            owner = got.owner if isinstance(got, Team) else got["owner"]
+            out.append((type(got).__name__, type(owner).__name__))
+        return out
+
+    cases = {
+        "class": lambda api: api.OmegaConf.to_container(api.OmegaConf.structured(User)),
+        "instance": lambda api: api.OmegaConf.to_container(api.OmegaConf.structured(User(name="bo", age=3))),
+        "create": lambda api: api.OmegaConf.to_container(api.OmegaConf.create({"u": User})),
+        "nested": lambda api: api.OmegaConf.to_container(api.OmegaConf.structured(Team)),
+        "attrs": lambda api: api.OmegaConf.to_container(api.OmegaConf.structured(AttrUser)),
+        "self_reference": lambda api: api.OmegaConf.to_container(api.OmegaConf.structured(Node(1, Node(2)))),
+        "enum_read": lambda api: api.OmegaConf.structured(User).color,
+        "enum_to_str": lambda api: api.OmegaConf.to_container(api.OmegaConf.structured(User), enum_to_str=True),
+        "path_read": lambda api: api.OmegaConf.structured(Team).home,
+        "get_type": lambda api: api.OmegaConf.get_type(api.OmegaConf.structured(User)),
+        "get_type_dict": lambda api: api.OmegaConf.get_type(api.OmegaConf.create({"a": 1})),
+        "get_type_field": lambda api: api.OmegaConf.get_type(api.OmegaConf.structured(Team), "owner"),
+        "get_type_none": lambda api: api.OmegaConf.get_type(api.OmegaConf.structured(Team), "backup"),
+        "get_type_value": lambda api: api.OmegaConf.get_type(api.OmegaConf.structured(User), "age"),
+        "modes": modes,
+        "merge_dict": merge(User, {"name": "joe", "age": "9", "color": "GREEN"}),
+        "merge_unknown_key": merge(User, {"email": "x"}),
+        "merge_bad_value": merge(User, {"age": "old"}),
+        "merge_bad_enum": merge(User, {"color": "BLUE"}),
+        "merge_subclass": merge(User, Admin),
+        "merge_base_into_subclass": merge(Admin, User),
+        "merge_unrelated": merge(User, Unrelated),
+        "merge_class_onto_dict": merge({"name": "a", "extra": 1}, User),
+        "merge_nested": merge(Team, {"owner": {"name": "a"}, "members": {"k": {"name": "b"}}, "queue": [{"name": "c"}]}),
+        "merge_into_none": merge(Team, {"backup": {"age": 1}}),
+        "merge_nested_unknown_key": merge(Team, {"members": {"k": {"nope": 1}}}),
+        "merge_nested_subclass": merge(Team, {"owner": Admin(name="a")}),
+        "merge_nested_unrelated": merge(Team, {"owner": Unrelated()}),
+        "merge_typed_list": merge(Team, {"tags": ["x", 1], "pair": ["3", 4]}),
+        "merge_attrs": merge(AttrUser, {"age": "5"}),
+        "to_object": to_object(User, {"name": "n"}),
+        "to_object_missing": to_object(User, {}),
+        "to_object_nested": to_object(Team, {"owner": {"name": "o"}, "members": {"k": {"name": "m"}}, "queue": [{"name": "q"}]}),
+        "to_object_attrs": to_object(AttrUser, {}),
+    }
+    assignments = {
+        (User, "age"): ["12", "x", 1.5, True, None, "???", "${name}"],
+        (User, "name"): [3, 1.5, None],
+        (User, "color"): ["GREEN", 2, "Color.GREEN", "BLUE", 9, Color.GREEN, None],
+        (Team, "owner"): [User(name="z"), Admin(name="a"), Admin, Unrelated(), {"name": "d"}, None, 3],
+        (Team, "backup"): [None, User(name="z"), {"name": "d"}],
+        (Team, "members"): [{"a": User(name="m")}, {"a": {"name": "d"}}, {"a": Unrelated()}, {"a": 1}],
+        (Team, "queue"): [[User(name="q")], [{"name": "d"}], [Unrelated()], [1]],
+        (Team, "tags"): [["x", 1], "text", None],
+        (Team, "pair"): [(3, 4), ["a", "b"]],
+        (Team, "home"): ["/a/b", pathlib.Path("/c"), 3],
+        (Team, "anything"): [1, [1], {"a": 1}, User, Color.RED],
+    }
+    for (cls, key), values in assignments.items():
+        for index, value in enumerate(values):
+            cases[f"set_{cls.__name__}_{key}_{index}"] = set_item(cls, key, value)
+    return [pytest.param(case, id=name) for name, case in cases.items()]
+
+
+class TestStructuredConfigs:
+    """Dataclasses, attrs classes and enums as config schemas."""
+
+    @staticmethod
+    def plain(value: Any) -> Any:
+        """A result without the differences between omegaconf 2.3 and 2.4.
+
+        omegaconf 2.4 keeps tuples and gives `NoneType` as the type of None.
+        """
+        plain = TestStructuredConfigs.plain
+        if value is type(None):
+            return None
+        if isinstance(value, dict):
+            return {key: plain(item) for key, item in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [plain(item) for item in value]
+        if is_dataclass(value) and not isinstance(value, type):
+            return type(value), {item.name: plain(getattr(value, item.name)) for item in fields(value)}
+        return value
+
+    @staticmethod
+    def outcome(case: Any, api: Any) -> Any:
+        try:
+            with warnings.catch_warnings():
+                # omegaconf 2.4 deprecates converting a value on assignment.
+                warnings.simplefilter("ignore", FutureWarning)
+                return TestStructuredConfigs.plain(case(api))
+        except Exception as error:  # noqa: BLE001
+            # omegaconf derives its key and type errors from the builtin ones raised here.
+            for base in (KeyError, AttributeError, TypeError):
+                if isinstance(error, base):
+                    return base
+            return type(error).__name__
+
+    @pytest.mark.parametrize("case", _structured_cases())
+    def test_same_as_omegaconf(self, case: Any) -> None:
+        import omegaconf
+
+        assert self.outcome(case, rust_omegaconf) == self.outcome(case, omegaconf)
+
+    def test_enum_field_accepts_name_and_value(self) -> None:
+        class Level(enum.Enum):
+            LOW = "low"
+            HIGH = "high"
+
+        cfg = OmegaConf.structured(make_dataclass("Leveled", [("level", Level, Level.LOW)]))
+        for value in ("HIGH", "Level.HIGH", "high", Level.HIGH):
+            cfg.level = Level.LOW
+            cfg.level = value
+            assert cfg.level is Level.HIGH
+        cfg = OmegaConf.structured(User)
+        cfg.color = 2
+        assert cfg.color is Color.GREEN
+        with pytest.raises(rust_omegaconf.ValidationError):
+            cfg.color = "2"
+
+    def test_instance_accepts_only_its_fields(self) -> None:
+        cfg = OmegaConf.structured(User)
+        with pytest.raises(KeyError, match="Key 'email' not in 'User'"):
+            cfg["email"] = "a@b"
+        with pytest.raises(AttributeError, match="Key 'email' not in 'User'"):
+            cfg.email = "a@b"
+        with pytest.raises(TypeError, match="does not support deletion"):
+            del cfg["age"]
+        assert list(cfg.keys()) == ["name", "age", "color"]
+
+    def test_open_dict_allows_new_fields(self) -> None:
+        cfg = OmegaConf.structured(User)
+        with rust_omegaconf.open_dict(cfg):
+            cfg.email = "a@b"
+        assert cfg.email == "a@b"
+
+    def test_plain_parent_stays_open(self) -> None:
+        cfg = OmegaConf.create({"user": User})
+        cfg.other = 1
+        with pytest.raises(KeyError):
+            cfg.user["other"] = 1
+
+    def test_frozen_class_is_readonly(self) -> None:
+        from lerna.lerna import ReadonlyConfigError
+
+        cfg = OmegaConf.create({"frozen": Frozen, "y": 1})
+        cfg.y = 2
+        assert OmegaConf.is_readonly(cfg.frozen)
+        with pytest.raises(ReadonlyConfigError):
+            cfg.frozen.x = 2
+
+    def test_update_validates_and_merges(self) -> None:
+        cfg = OmegaConf.structured(Team)
+        OmegaConf.update(cfg, "owner.age", "3")
+        OmegaConf.update(cfg, "owner", {"name": "u"})
+        OmegaConf.update(cfg, "members.a", User(name="m"))
+        assert cfg.owner == {"name": "u", "age": 3, "color": Color.RED}
+        assert OmegaConf.get_type(cfg.members.a) is User
+        OmegaConf.update(cfg, "owner", Admin(name="a"), merge=False)
+        assert OmegaConf.get_type(cfg.owner) is Admin
+
+    def test_class_follows_views_and_copies(self) -> None:
+        cfg = OmegaConf.create({"users": [User, Admin]})
+        assert [OmegaConf.get_type(user) for user in cfg.users] == [User, Admin]
+        copy = OmegaConf.create(cfg.users[1])
+        assert OmegaConf.get_type(copy) is Admin
+
+    def test_yaml_round_trip(self) -> None:
+        text = OmegaConf.to_yaml(OmegaConf.structured(User(name="bo", color=Color.GREEN)))
+        assert text == "name: bo\nage: 7\ncolor: GREEN\n"
+        cfg = OmegaConf.merge(User, OmegaConf.create(text))
+        assert cfg.color is Color.GREEN
+
+    def test_type_interpolation_is_checked_on_read(self) -> None:
+        cfg = OmegaConf.merge(User, {"name": "x", "age": "${name}"})
+        with pytest.raises(rust_omegaconf.InterpolationValidationError):
+            _ = cfg.age
+
+    def test_typing_module_hints(self) -> None:
+        hints = [
+            ("count", typing.Optional[int], None),  # noqa: UP045
+            ("items", typing.List[int], field(default_factory=list)),  # noqa: UP006
+            ("users", typing.Dict[str, User], field(default_factory=dict)),  # noqa: UP006
+        ]
+        cfg = OmegaConf.merge(make_dataclass("Legacy", hints), {"count": "3", "items": ["1"], "users": {"k": {"name": "z"}}})
+        assert OmegaConf.to_container(cfg) == {"count": 3, "items": [1], "users": {"k": {"name": "z", "age": 7, "color": Color.RED}}}
+        assert OmegaConf.get_type(cfg.users.k) is User
+
+    @pytest.mark.parametrize("hint", [int | str, bytes])
+    def test_unsupported_type_hint(self, hint: Any) -> None:
+        @dataclass
+        class Unsupported:
+            x: hint = None  # type: ignore[valid-type]
+
+        with pytest.raises(rust_omegaconf.ValidationError):
+            OmegaConf.structured(Unsupported)
+
+    def test_is_structured_config(self) -> None:
+        assert [rust_omegaconf.is_structured_config(obj) for obj in (User, User(), AttrUser, {}, 3)] == [True, True, True, False, False]
+
+    def test_vanilla_structured_config_keeps_enum_members(self) -> None:
+        import omegaconf
+
+        cfg = OmegaConf.create(omegaconf.OmegaConf.structured(User(name="v")))
+        assert OmegaConf.to_container(cfg) == {"name": "v", "age": 7, "color": Color.RED}
+        assert OmegaConf.get_type(cfg) is dict
 
 
 class TestLoad:

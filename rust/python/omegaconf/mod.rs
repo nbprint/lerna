@@ -8,6 +8,7 @@ mod context;
 mod dictconfig;
 mod listconfig;
 mod omegaconf;
+mod schema;
 
 pub use context::PyFlagOverride;
 pub use dictconfig::PyDictConfig;
@@ -20,7 +21,9 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
 
 use lerna::config::{ConfigDict, ConfigValue};
-use lerna::omegaconf::{Config, ErrorKind, NodeId, OmegaConfError, Resolved};
+use lerna::omegaconf::{
+    Config, ErrorKind, NodeId, ObjectType, OmegaConfError, Resolved, Type, TypeSpec,
+};
 
 use crate::config::config_value_to_py;
 
@@ -179,9 +182,7 @@ pub(crate) fn resolved_to_py(
         Resolved::Node(id) if cfg.is_container(id) && !cfg.is_none(id) => {
             node_view(py, tree.clone_ref(py), cfg, id)
         }
-        Resolved::Node(id) => {
-            config_value_to_py(py, &cfg.to_container(id, false, false).map_err(to_py_err)?)
-        }
+        Resolved::Node(id) => leaf_to_py(py, cfg, id),
         Resolved::Value(value @ (ConfigValue::Dict(_) | ConfigValue::List(_))) => {
             let mut computed = Config::new(value).map_err(to_py_err)?;
             computed.set_flag(computed.root(), "readonly", Some(true));
@@ -189,6 +190,26 @@ pub(crate) fn resolved_to_py(
         }
         Resolved::Value(value) => config_value_to_py(py, &value),
     }
+}
+
+/// The Python object for a node that is not a container. An enum member is returned
+/// as the member of its Python enum.
+pub(crate) fn leaf_to_py(py: Python<'_>, cfg: &Config, id: NodeId) -> PyResult<Py<PyAny>> {
+    let value = cfg.to_container(id, false, false).map_err(to_py_err)?;
+    if let (Some(ObjectType::Enum(reference)), ConfigValue::String(name)) =
+        (cfg.object_type(id), &value)
+    {
+        return schema::enum_member(py, reference, name);
+    }
+    if let (Type::Path, ConfigValue::String(path)) = (&cfg.spec(id).ty, &value) {
+        if !cfg.is_missing(id) && !cfg.is_interpolation(id) {
+            return Ok(schema::helper(py)?
+                .getattr("pathlib")?
+                .call_method1("Path", (path,))?
+                .unbind());
+        }
+    }
+    config_value_to_py(py, &value)
 }
 
 /// The name a dict key is stored under and, for a key that is not a string, the key.
@@ -212,7 +233,7 @@ pub(crate) fn key_of(key: &Bound<'_, PyAny>) -> PyResult<(String, Option<ConfigV
 }
 
 /// Whether an object is a DictConfig or ListConfig of the omegaconf package.
-fn is_vanilla_container(obj: &Bound<'_, PyAny>) -> bool {
+pub(crate) fn is_vanilla_container(obj: &Bound<'_, PyAny>) -> bool {
     obj.get_type()
         .module()
         .is_ok_and(|module| module == "omegaconf.dictconfig" || module == "omegaconf.listconfig")
@@ -280,7 +301,9 @@ pub(crate) fn equals(
     id: NodeId,
     other: &Bound<'_, PyAny>,
 ) -> PyResult<bool> {
-    let Ok(other) = to_value(other).and_then(|value| Config::new(value).map_err(to_py_err)) else {
+    let Ok(other) = schema::to_input(other)
+        .and_then(|input| Config::from_input(&TypeSpec::any(), &input).map_err(to_py_err))
+    else {
         return Ok(false);
     };
     let other = other.to_container(other.root(), false, false);
@@ -301,8 +324,16 @@ fn read_write(config: Py<PyAny>) -> PyFlagOverride {
     PyFlagOverride::single(config, "readonly", Some(false))
 }
 
+/// Whether an object is a dataclass or attrs class, or an instance of one.
+#[pyfunction]
+fn is_structured_config(obj: &Bound<'_, PyAny>) -> PyResult<bool> {
+    schema::is_structured(obj)
+}
+
 fn add_all(m: &Bound<PyModule>) -> PyResult<()> {
     let py = m.py();
+    m.add_function(wrap_pyfunction!(is_structured_config, m)?)?;
+    m.add("SCMode", schema::helper(py)?.getattr("SCMode")?)?;
     m.add_class::<PyContainer>()?;
     m.add_class::<PyDictConfig>()?;
     m.add_class::<PyListConfig>()?;

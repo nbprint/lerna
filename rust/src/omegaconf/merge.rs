@@ -1,9 +1,11 @@
 // Copyright (c) Lerna Contributors. All Rights Reserved
 //! Merging configs, and updating a config by key path.
 
-use super::config::{err, Config, Content, NodeId, Resolved, Type};
+use super::config::{err, Config, Content, NodeId, Resolved, Type, TypeSpec};
 use super::errors::{ErrorKind, Result};
 use super::interpolation::split_key;
+use super::schema::{Input, ObjectType, StructRef};
+use super::text::py_repr;
 use crate::config::{ConfigDict, ConfigValue};
 
 /// How a list is merged into another list.
@@ -86,8 +88,8 @@ impl Config {
             .child(dest, key)
             .is_some_and(|target| self.node(target).spec.ty != Type::Any);
         if typed_target || self.element_spec(dest).ty != Type::Any {
-            // The destination decides the type: validate the plain value against it.
-            return self.set(dest, key, &src.to_container(node, false, false)?);
+            // The destination decides the type: validate the value against it.
+            return self.set_input(dest, key, &src.to_input(node));
         }
         // Otherwise the source node replaces the item, bringing its type and flags.
         self.check_writable(dest)?;
@@ -127,6 +129,26 @@ impl Config {
         Ok(())
     }
 
+    /// The struct that a node of `src` is an instance of.
+    fn instance_of(src: &Config, node: NodeId) -> Option<StructRef> {
+        match src.object_type(node) {
+            Some(ObjectType::Struct(reference)) => Some(reference),
+            _ => None,
+        }
+    }
+
+    /// Give a container that is None, missing or an interpolation the content a new
+    /// container of its type has: the defaults of its struct, or nothing.
+    fn expand(&mut self, id: NodeId, dict: bool) -> Result<()> {
+        if let Type::Struct(reference) = self.spec(id).ty {
+            self.assign_input(id, &reference.instance())
+        } else if dict {
+            self.assign(id, &ConfigValue::Dict(ConfigDict::new()))
+        } else {
+            self.assign(id, &ConfigValue::List(Vec::new()))
+        }
+    }
+
     fn merge_dicts(
         &mut self,
         dest: NodeId,
@@ -134,7 +156,7 @@ impl Config {
         node: NodeId,
         mode: ListMergeMode,
     ) -> Result<()> {
-        let empty_dict = ConfigValue::Dict(ConfigDict::new());
+        let source_struct = Self::instance_of(src, node);
         let Content::Dict(source) = &src.node(node).content else {
             if !src.is_missing(node) {
                 // None or an interpolation replaces the destination.
@@ -142,8 +164,29 @@ impl Config {
             }
             return Ok(());
         };
+        if let Some(source_struct) = source_struct {
+            let expected = match self.spec(dest).ty {
+                Type::Struct(declared) if !matches!(self.node(dest).content, Content::Dict(_)) => {
+                    Some(declared)
+                }
+                _ => Self::instance_of(self, dest),
+            };
+            if let Some(expected) = expected {
+                if !source_struct.is_subclass_of(expected) {
+                    return Err(err(
+                        ErrorKind::Validation,
+                        format!(
+                            "Merge error: {} is not a subclass of {}. value: {}",
+                            source_struct.name(),
+                            expected.name(),
+                            py_repr(&src.to_container(node, false, false)?)
+                        ),
+                    ));
+                }
+            }
+        }
         if !matches!(self.node(dest).content, Content::Dict(_)) {
-            self.assign(dest, &empty_dict)?;
+            self.expand(dest, true)?;
         }
         for (key, &src_child) in source {
             let src_missing = src.is_missing(src_child);
@@ -154,12 +197,7 @@ impl Config {
                     && !src_missing
                     && !src.is_none(src_child)
                 {
-                    let empty = if self.is_dict(child) {
-                        &empty_dict
-                    } else {
-                        &ConfigValue::List(Vec::new())
-                    };
-                    self.assign(child, empty)?;
+                    self.expand(child, self.is_dict(child))?;
                 }
                 // An interpolation to a container is replaced by a copy of the
                 // container, which is then merged into.
@@ -183,8 +221,33 @@ impl Config {
                 }
                 // A missing source value keeps the destination value.
                 Some(_) if src_missing => {}
-                _ => self.set_node(dest, key, src, src_child)?,
+                Some(_) => self.set_node(dest, key, src, src_child)?,
+                None => {
+                    let element = self.element_spec(dest);
+                    let plain_dict = matches!(src.node(src_child).content, Content::Dict(_))
+                        && Self::instance_of(src, src_child).is_none();
+                    match element.ty {
+                        // A dict merged into a new item of a struct type starts from the
+                        // defaults of that struct.
+                        Type::Struct(reference) if plain_dict => {
+                            self.check_new_key(dest, key)?;
+                            let child = self.wrap_input(&element, &reference.instance())?;
+                            self.attach(dest, key, child);
+                            self.merge_nodes(child, src, src_child, mode)?;
+                        }
+                        // A field of a derived struct is added to an instance of its base.
+                        _ if source_struct.is_some() => {
+                            self.with_flag(dest, "struct", Some(false), |cfg| {
+                                cfg.set_node(dest, key, src, src_child)
+                            })?;
+                        }
+                        _ => self.set_node(dest, key, src, src_child)?,
+                    }
+                }
             }
+        }
+        if let Some(source_struct) = source_struct {
+            self.nodes[dest.0].object = Some(ObjectType::Struct(source_struct));
         }
         Ok(())
     }
@@ -202,22 +265,36 @@ impl Config {
             }
             return Ok(());
         };
-        let keep =
-            mode != ListMergeMode::Replace && matches!(self.node(dest).content, Content::List(_));
-        let mut items = if keep {
-            self.to_container(dest, false, false)?
-        } else {
-            ConfigValue::List(Vec::new())
+        let mut items = match &self.node(dest).content {
+            Content::List(kept) if mode != ListMergeMode::Replace => {
+                kept.iter().map(|child| self.to_input(*child)).collect()
+            }
+            _ => Vec::new(),
         };
-        if let ConfigValue::List(items) = &mut items {
-            for &child in source {
-                let value = src.to_container(child, false, false)?;
-                if mode != ListMergeMode::ExtendUnique || !items.contains(&value) {
-                    items.push(value);
+        let element = self.element_spec(dest);
+        for &child in source {
+            let plain_dict = matches!(src.node(child).content, Content::Dict(_))
+                && Self::instance_of(src, child).is_none();
+            let value = match element.ty {
+                // A dict in a list of a struct type is merged into the defaults of the struct.
+                Type::Struct(reference) if plain_dict => {
+                    let mut item = Config::from_input(
+                        &TypeSpec::required(element.ty.clone()),
+                        &reference.instance(),
+                    )?;
+                    item.merge_nodes(item.root, src, child, mode)?;
+                    item.to_input(item.root)
                 }
+                _ => src.to_input(child),
+            };
+            let plain = value.to_value();
+            if mode != ListMergeMode::ExtendUnique
+                || !items.iter().any(|item: &Input| item.to_value() == plain)
+            {
+                items.push(value);
             }
         }
-        self.assign(dest, &items)
+        self.assign_input(dest, &Input::List(items))
     }
 
     /// Set the value at a key path below `id`, creating the dicts on the way, as
@@ -230,6 +307,18 @@ impl Config {
         id: NodeId,
         key: &str,
         value: &ConfigValue,
+        merge: bool,
+        force_add: bool,
+    ) -> Result<()> {
+        self.update_input(id, key, &Input::Value(value.clone()), merge, force_add)
+    }
+
+    /// [`Config::update`] for a value that may hold struct instances and enum members.
+    pub fn update_input(
+        &mut self,
+        id: NodeId,
+        key: &str,
+        value: &Input,
         merge: bool,
         force_add: bool,
     ) -> Result<()> {
@@ -261,15 +350,22 @@ impl Config {
             };
         }
         let apply = |cfg: &mut Self| -> Result<()> {
-            if merge && matches!(value, ConfigValue::Dict(_) | ConfigValue::List(_)) {
+            let container = matches!(
+                value,
+                Input::List(_)
+                    | Input::Dict(_)
+                    | Input::Struct(..)
+                    | Input::Value(ConfigValue::Dict(_) | ConfigValue::List(_))
+            );
+            if merge && container {
                 if let Some(target) = cfg.child(current, last) {
                     if cfg.is_container(target) {
-                        let other = Config::new(value.clone())?;
+                        let other = Config::from_input(&TypeSpec::any(), value)?;
                         return cfg.merge_nodes(target, &other, other.root, ListMergeMode::Replace);
                     }
                 }
             }
-            cfg.set(current, last, value)
+            cfg.set_input(current, last, value)
         };
         if force_add {
             self.with_flag(current, "struct", Some(false), apply)

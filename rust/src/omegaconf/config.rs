@@ -10,6 +10,7 @@ use indexmap::IndexMap;
 use super::errors::{ErrorKind, OmegaConfError, Result};
 use super::flags::Flags;
 use super::grammar;
+use super::schema::{EnumRef, Input, ObjectType, StructRef};
 use super::text::{float_repr, parse_float, parse_int, py_repr};
 use super::yaml;
 use crate::config::{ConfigDict, ConfigValue};
@@ -30,6 +31,8 @@ pub enum Type {
     Path,
     List(Box<TypeSpec>),
     Dict(Box<TypeSpec>),
+    Enum(EnumRef),
+    Struct(StructRef),
 }
 
 impl fmt::Display for Type {
@@ -43,6 +46,8 @@ impl fmt::Display for Type {
             Type::Path => write!(f, "Path"),
             Type::List(element) => write!(f, "List[{}]", element.ty),
             Type::Dict(element) => write!(f, "Dict[str, {}]", element.ty),
+            Type::Enum(reference) => write!(f, "{}", reference.name()),
+            Type::Struct(reference) => write!(f, "{}", reference.name()),
         }
     }
 }
@@ -96,6 +101,8 @@ pub(crate) struct Node {
     pub(crate) spec: TypeSpec,
     pub(crate) flags: Flags,
     pub(crate) content: Content,
+    /// Set when the content is a struct instance or an enum member.
+    pub(crate) object: Option<ObjectType>,
 }
 
 /// The outcome of reading a node: a node of the config, or a value an
@@ -153,8 +160,45 @@ fn special(value: &ConfigValue) -> Option<Content> {
     }
 }
 
+/// The name of the enum member that a value selects: the name itself, with or without
+/// the enum name in front, or the value of a member.
+fn enum_member(reference: EnumRef, value: &ConfigValue) -> Result<ConfigValue> {
+    let def = reference.def();
+    let found = match value {
+        ConfigValue::String(text) => {
+            let name = text.strip_prefix(&format!("{}.", def.name)).unwrap_or(text);
+            def.members
+                .iter()
+                .find(|(member, _)| member == name)
+                .or_else(|| def.members.iter().find(|(_, member)| member == value))
+        }
+        ConfigValue::Int(_) => def.members.iter().find(|(_, member)| member == value),
+        _ => None,
+    };
+    found
+        .map(|(name, _)| ConfigValue::String(name.clone()))
+        .ok_or_else(|| {
+            let valid: Vec<&str> = def.members.iter().map(|(name, _)| name.as_str()).collect();
+            let shown = match value {
+                ConfigValue::String(text) => text.clone(),
+                other => other.to_string(),
+            };
+            err(
+                ErrorKind::Validation,
+                format!(
+                    "Invalid value '{shown}', expected one of [{}]",
+                    valid.join(", ")
+                ),
+            )
+        })
+}
+
 /// Validate a scalar against `ty` and convert it, as the typed nodes of OmegaConf do.
+/// An enum member is returned as its name.
 pub(crate) fn convert(ty: &Type, value: &ConfigValue) -> Result<ConfigValue> {
+    if let Type::Enum(reference) = ty {
+        return enum_member(*reference, value);
+    }
     let converted = match (ty, value) {
         (Type::Any, _) => Some(value.clone()),
         (Type::Bool, ConfigValue::Bool(_)) => Some(value.clone()),
@@ -232,6 +276,7 @@ impl Config {
             spec,
             flags: Flags::new(),
             content: Content::None,
+            object: None,
         });
         NodeId(self.nodes.len() - 1)
     }
@@ -266,7 +311,17 @@ impl Config {
                 (Type::Any, ConfigValue::Dict(_) | ConfigValue::List(_)) => TypeSpec::any(),
                 (Type::Dict(element), ConfigValue::Dict(_))
                 | (Type::List(element), ConfigValue::List(_)) => (**element).clone(),
-                (Type::Dict(_) | Type::List(_), _)
+                (Type::Struct(reference), ConfigValue::Dict(_)) => {
+                    return Err(err(
+                        ErrorKind::Validation,
+                        format!(
+                            "Invalid type assigned: dict is not a subclass of {}. value: {}",
+                            reference.name(),
+                            py_repr(value)
+                        ),
+                    ));
+                }
+                (Type::Dict(_) | Type::List(_) | Type::Struct(_), _)
                 | (_, ConfigValue::Dict(_) | ConfigValue::List(_)) => {
                     return Err(err(
                         ErrorKind::Validation,
@@ -279,19 +334,235 @@ impl Config {
                 }
                 (ty, scalar) => {
                     let content = Content::Value(convert(ty, scalar)?);
-                    self.detach_children(id);
-                    self.nodes[id.0].content = content;
+                    let object = match ty {
+                        Type::Enum(reference) => Some(ObjectType::Enum(*reference)),
+                        _ => None,
+                    };
+                    self.replace_content(id, content, object);
                     return Ok(());
                 }
             };
             self.children_of(&element, value)?
         };
+        self.replace_content(id, content, None);
+        Ok(())
+    }
+
+    fn replace_content(&mut self, id: NodeId, content: Content, object: Option<ObjectType>) {
         self.detach_children(id);
         for child in children(&content) {
             self.nodes[child.0].parent = Some(id);
         }
         self.nodes[id.0].content = content;
+        self.nodes[id.0].object = object;
+    }
+
+    /// Create a config from a value that may hold struct instances and enum members.
+    pub fn from_input(spec: &TypeSpec, input: &Input) -> Result<Self> {
+        let mut config = Config {
+            nodes: Vec::new(),
+            root: NodeId(0),
+            cache: Mutex::default(),
+        };
+        config.root = config.wrap_input(spec, input)?;
+        if !config.is_container(config.root) {
+            return Err(err(
+                ErrorKind::Validation,
+                format!(
+                    "A config must be a dict or a list, got {}",
+                    py_repr(&input.to_value())
+                ),
+            ));
+        }
+        Ok(config)
+    }
+
+    /// Create a detached node of type `spec` holding `input`.
+    pub(crate) fn wrap_input(&mut self, spec: &TypeSpec, input: &Input) -> Result<NodeId> {
+        let id = self.alloc(spec.clone());
+        self.assign_input(id, input)?;
+        Ok(id)
+    }
+
+    /// Replace the content of a node, validating `input` against the node's type.
+    pub(crate) fn assign_input(&mut self, id: NodeId, input: &Input) -> Result<()> {
+        let spec = self.node(id).spec.clone();
+        let mismatch = |input: &Input| {
+            err(
+                ErrorKind::Validation,
+                format!(
+                    "Value {} cannot be assigned to a field of type {}",
+                    py_repr(&input.to_value()),
+                    spec.ty
+                ),
+            )
+        };
+        let (content, object) = match input {
+            Input::Value(value) => return self.assign(id, value),
+            Input::Enum(reference, name) => {
+                let value = match &spec.ty {
+                    Type::Any => ConfigValue::String(name.clone()),
+                    Type::Enum(expected) if expected == reference => {
+                        ConfigValue::String(name.clone())
+                    }
+                    // A string node holds the text of the member, as `str(member)` gives it.
+                    Type::Str => {
+                        let text = format!("{}.{name}", reference.name());
+                        return self.assign(id, &ConfigValue::String(text));
+                    }
+                    _ => return Err(mismatch(input)),
+                };
+                (Content::Value(value), Some(ObjectType::Enum(*reference)))
+            }
+            Input::List(items) => {
+                let element = match &spec.ty {
+                    Type::Any => TypeSpec::any(),
+                    Type::List(element) => (**element).clone(),
+                    _ => return Err(mismatch(input)),
+                };
+                let mut list = Vec::with_capacity(items.len());
+                for item in items {
+                    list.push(self.wrap_input(&element, item)?);
+                }
+                (Content::List(list), None)
+            }
+            Input::Dict(items) => {
+                let element = match &spec.ty {
+                    Type::Any => TypeSpec::any(),
+                    Type::Dict(element) => (**element).clone(),
+                    Type::Struct(reference) => {
+                        return Err(err(
+                            ErrorKind::Validation,
+                            format!(
+                                "Invalid type assigned: dict is not a subclass of {}. value: {}",
+                                reference.name(),
+                                py_repr(&input.to_value())
+                            ),
+                        ));
+                    }
+                    _ => return Err(mismatch(input)),
+                };
+                let mut map = IndexMap::new();
+                for (key, item) in items {
+                    let child = self.wrap_input(&element, item)?;
+                    if !matches!(key, ConfigValue::String(_)) {
+                        self.nodes[child.0].typed_key = Some(key.clone());
+                    }
+                    let name = match key {
+                        ConfigValue::String(name) => name.clone(),
+                        typed => typed.to_string(),
+                    };
+                    map.insert(name, child);
+                }
+                (Content::Dict(map), None)
+            }
+            Input::Struct(reference, values) => {
+                match &spec.ty {
+                    Type::Any => {}
+                    Type::Struct(expected) if reference.is_subclass_of(*expected) => {}
+                    Type::Struct(expected) => {
+                        return Err(err(
+                            ErrorKind::Validation,
+                            format!(
+                                "Invalid type assigned: {} is not a subclass of {}. value: {}",
+                                reference.name(),
+                                expected.name(),
+                                py_repr(&input.to_value())
+                            ),
+                        ));
+                    }
+                    other => {
+                        return Err(err(
+                            ErrorKind::Validation,
+                            format!("Cannot assign {} to {other}", reference.name()),
+                        ));
+                    }
+                }
+                let Some(def) = reference.get() else {
+                    return Err(err(
+                        ErrorKind::Validation,
+                        "A struct was used before it was defined",
+                    ));
+                };
+                let mut map = IndexMap::new();
+                for (name, field) in &def.fields {
+                    let child = match values.iter().find(|(given, _)| given == name) {
+                        Some((_, value)) => self.wrap_input(field, value)?,
+                        None => self.wrap(field, &ConfigValue::Missing)?,
+                    };
+                    map.insert(name.clone(), child);
+                }
+                // Keys added to an instance that are not fields of its struct.
+                for (name, value) in values {
+                    if !def.fields.contains_key(name) {
+                        let child = self.wrap_input(&TypeSpec::any(), value)?;
+                        map.insert(name.clone(), child);
+                    }
+                }
+                if def.frozen {
+                    self.nodes[id.0].flags.set("readonly", Some(true));
+                }
+                (Content::Dict(map), Some(ObjectType::Struct(*reference)))
+            }
+        };
+        self.replace_content(id, content, object);
         Ok(())
+    }
+
+    /// What the node holds when it is a struct instance or an enum member.
+    pub fn object_type(&self, id: NodeId) -> Option<ObjectType> {
+        self.node(id).object
+    }
+
+    /// The declared type of a node.
+    pub fn spec(&self, id: NodeId) -> &TypeSpec {
+        &self.node(id).spec
+    }
+
+    /// The struct a dict node is an instance of.
+    fn struct_of(&self, id: NodeId) -> Option<StructRef> {
+        match self.node(id).object {
+            Some(ObjectType::Struct(reference)) => Some(reference),
+            _ => None,
+        }
+    }
+
+    /// A copy of a node and everything below it, with interpolations as written,
+    /// that keeps struct instances and enum members.
+    pub fn to_input(&self, id: NodeId) -> Input {
+        let node = self.node(id);
+        match (&node.content, node.object) {
+            (Content::Dict(map), Some(ObjectType::Struct(reference))) => Input::Struct(
+                reference,
+                map.iter()
+                    .map(|(key, child)| (key.clone(), self.to_input(*child)))
+                    .collect(),
+            ),
+            (Content::Dict(map), _) => Input::Dict(
+                map.iter()
+                    .map(|(key, child)| {
+                        let key = self
+                            .node(*child)
+                            .typed_key
+                            .clone()
+                            .unwrap_or_else(|| ConfigValue::String(key.clone()));
+                        (key, self.to_input(*child))
+                    })
+                    .collect(),
+            ),
+            (Content::List(items), _) => {
+                Input::List(items.iter().map(|child| self.to_input(*child)).collect())
+            }
+            (Content::Value(ConfigValue::String(name)), Some(ObjectType::Enum(reference))) => {
+                Input::Enum(reference, name.clone())
+            }
+            (Content::Value(value), _) => Input::Value(value.clone()),
+            (Content::None, _) => Input::Value(ConfigValue::Null),
+            (Content::Missing, _) => Input::Value(ConfigValue::Missing),
+            (Content::Interpolation(text), _) => {
+                Input::Value(ConfigValue::Interpolation(text.clone()))
+            }
+        }
     }
 
     /// Wrap the items of a dict or a list into detached nodes of type `element`.
@@ -331,7 +602,8 @@ impl Config {
 
     pub fn is_dict(&self, id: NodeId) -> bool {
         let node = self.node(id);
-        matches!(node.content, Content::Dict(_)) || matches!(node.spec.ty, Type::Dict(_))
+        matches!(node.content, Content::Dict(_))
+            || matches!(node.spec.ty, Type::Dict(_) | Type::Struct(_))
     }
 
     pub fn is_list(&self, id: NodeId) -> bool {
@@ -481,6 +753,15 @@ impl Config {
     /// Check that a key that is not in the container may be added to it.
     pub(crate) fn check_new_key(&self, id: NodeId, key: &str) -> Result<()> {
         match &self.node(id).content {
+            // A struct instance accepts only its fields, unless its own struct flag is off.
+            Content::Dict(_) if self.node_flag(id, "struct") == Some(false) => Ok(()),
+            Content::Dict(_) if self.struct_of(id).is_some() => Err(err(
+                ErrorKind::ConfigKey,
+                format!(
+                    "Key '{key}' not in '{}'",
+                    self.struct_of(id).map(StructRef::name).unwrap_or_default()
+                ),
+            )),
             Content::Dict(_) if self.get_flag(id, "struct") == Some(true) => Err(err(
                 ErrorKind::ConfigKey,
                 format!("Key '{key}' is not in struct: '{}'", self.full_key(id)),
@@ -524,6 +805,33 @@ impl Config {
     ///
     /// A typed item keeps its type and validates the value. An untyped item is
     /// replaced by a node of the container's element type.
+    /// Assign a value that may hold struct instances and enum members, as [`Config::set`]
+    /// does for plain values.
+    pub fn set_input(&mut self, id: NodeId, key: &str, input: &Input) -> Result<()> {
+        if let Input::Value(value) = input {
+            return self.set(id, key, value);
+        }
+        self.check_writable(id)?;
+        let Some(target) = self.child(id, key) else {
+            self.check_new_key(id, key)?;
+            let child = self.wrap_input(&self.element_spec(id), input)?;
+            self.attach(id, key, child);
+            return Ok(());
+        };
+        let typed = self.node(target).spec.ty != Type::Any;
+        let scalar_to_scalar = !matches!(
+            self.node(target).content,
+            Content::Dict(_) | Content::List(_)
+        ) && matches!(input, Input::Enum(..));
+        if typed || scalar_to_scalar {
+            self.assign_input(target, input)
+        } else {
+            let child = self.wrap_input(&self.element_spec(id), input)?;
+            self.attach(id, key, child);
+            Ok(())
+        }
+    }
+
     pub fn set(&mut self, id: NodeId, key: &str, value: &ConfigValue) -> Result<()> {
         self.check_writable(id)?;
         let Some(target) = self.child(id, key) else {
@@ -553,8 +861,19 @@ impl Config {
         key: ConfigValue,
         value: &ConfigValue,
     ) -> Result<()> {
+        self.set_typed_key_input(id, key, &Input::Value(value.clone()))
+    }
+
+    /// Assign a value that may hold struct instances and enum members under a key
+    /// that is not a string.
+    pub fn set_typed_key_input(
+        &mut self,
+        id: NodeId,
+        key: ConfigValue,
+        value: &Input,
+    ) -> Result<()> {
         let name = key.to_string();
-        self.set(id, &name, value)?;
+        self.set_input(id, &name, value)?;
         if let Some(child) = self.child(id, &name) {
             self.nodes[child.0].typed_key = Some(key);
         }
@@ -578,6 +897,26 @@ impl Config {
         Ok(())
     }
 
+    /// Insert a value that may hold struct instances and enum members in a list.
+    pub fn insert_input(&mut self, id: NodeId, index: usize, input: &Input) -> Result<()> {
+        if let Input::Value(value) = input {
+            return self.insert(id, index, value);
+        }
+        self.check_writable(id)?;
+        if !matches!(self.node(id).content, Content::List(_)) {
+            return Err(err(
+                ErrorKind::ConfigType,
+                format!("Cannot insert: '{}' is not a list", self.full_key(id)),
+            ));
+        }
+        let child = self.wrap_input(&self.element_spec(id), input)?;
+        self.nodes[child.0].parent = Some(id);
+        if let Content::List(items) = &mut self.nodes[id.0].content {
+            items.insert(index.min(items.len()), child);
+        }
+        Ok(())
+    }
+
     pub fn append(&mut self, id: NodeId, value: &ConfigValue) -> Result<()> {
         self.insert(id, self.len(id), value)
     }
@@ -586,11 +925,25 @@ impl Config {
     pub fn delete(&mut self, id: NodeId, key: &str) -> Result<()> {
         self.check_writable(id)?;
         let struct_mode = self.get_flag(id, "struct") == Some(true);
+        let node_struct = self.node_flag(id, "struct");
+        let object = self.node(id).object;
         let removed = match &mut self.nodes[id.0].content {
             Content::Dict(_) if struct_mode => {
                 return Err(err(
                     ErrorKind::ConfigType,
                     "DictConfig in struct mode does not support deletion",
+                ));
+            }
+            Content::Dict(_)
+                if matches!(object, Some(ObjectType::Struct(_))) && node_struct != Some(false) =>
+            {
+                let name = match object {
+                    Some(ObjectType::Struct(reference)) => reference.name(),
+                    _ => String::new(),
+                };
+                return Err(err(
+                    ErrorKind::ConfigType,
+                    format!("{name} (DictConfig) does not support deletion"),
                 ));
             }
             Content::Dict(map) => map
