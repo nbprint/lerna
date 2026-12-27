@@ -870,8 +870,9 @@ def test_instantiate_adam_conf_with_convert(instantiate_func: Any) -> None:
     expected = Adam(lr=0.123, params=adam_params)
     assert res.params == expected.params
     assert res.lr == expected.lr
-    assert isinstance(res.betas, list)
-    assert list(res.betas) == list(expected.betas)  # OmegaConf converts tuples to lists
+    # OmegaConf before 2.4 converts tuples to lists
+    assert isinstance(res.betas, tuple if hasattr(OmegaConf, "is_tuple") else list)
+    assert list(res.betas) == list(expected.betas)
     assert res.eps == expected.eps
     assert res.weight_decay == expected.weight_decay
     assert res.amsgrad == expected.amsgrad
