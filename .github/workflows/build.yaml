@@ -116,6 +116,12 @@ jobs:
           token: ${{ secrets.CODECOV_TOKEN }}
         if: matrix.target == 'native'
 
+      - name: Test (OmegaConf 2.4)
+        run: |
+          uv pip install omegaconf==2.4.1rc4
+          make test-py
+        if: matrix.platform.name == 'ubuntu-24.04'
+
       - name: Free disk space
         run: |
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/share/swift
