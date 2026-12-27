@@ -18,7 +18,6 @@ from lerna.test_utils.test_utils import run_python_script
 from lerna.types import RunMode
 from lerna.utils import instantiate
 
-pytestmark = mark.filterwarnings(r"ignore:register_new_resolver\(\) is deprecated:UserWarning:lerna.core.utils")
 requires_missing_literals = mark.skipif(not hasattr(OmegaConf, "structural_equality"), reason="OmegaConf lacks escaped missing literals")
 
 
@@ -167,7 +166,7 @@ def test_interpolation_preserves_static_missing_suffix(default_type) -> None:
             "chained",
             marks=mark.xfail(
                 strict=True,
-                reason="Lerna's Defaults List does not resolve an interpolation that refers to another interpolated default",
+                reason="The chain starts from prefix/${db}, which fails as in the embedded_group case",
             ),
         ),
     ],
