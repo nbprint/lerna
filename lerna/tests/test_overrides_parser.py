@@ -2214,6 +2214,13 @@ def test_glob_filter(include: list[str], exclude: list[str], expected: list[str]
             id="inside_primitive",
         ),
         param(
+            "key=2026 year \t to date",
+            "key",
+            "2026 year \t to date",
+            ValueType.ELEMENT,
+            id="inside_primitive_after_int",
+        ),
+        param(
             "key='  foo,bar\t'",
             "key",
             QuotedString(text="  foo,bar\t", quote=Quote.single),

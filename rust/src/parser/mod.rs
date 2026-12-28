@@ -530,6 +530,35 @@ impl OverrideParser {
                             return self.parse_unquoted_value();
                         }
                     }
+                    // Whitespace followed by more value content makes the whole thing a
+                    // string (e.g., "2026 year to date"), matching Hydra's primitive rule
+                    if next == ' ' || next == '\t' {
+                        let after_ws = self.input[self.pos..]
+                            .iter()
+                            .find(|&&ch| ch != ' ' && ch != '\t');
+                        if let Some(&after) = after_ws {
+                            if after.is_alphanumeric()
+                                || matches!(
+                                    after,
+                                    '_' | '-'
+                                        | '.'
+                                        | '/'
+                                        | ':'
+                                        | '*'
+                                        | '?'
+                                        | '$'
+                                        | '%'
+                                        | '+'
+                                        | '@'
+                                        | '|'
+                                        | '\\'
+                                )
+                            {
+                                self.pos = saved_pos;
+                                return self.parse_unquoted_value();
+                            }
+                        }
+                    }
                 }
                 result
             }
@@ -3266,6 +3295,27 @@ mod tests {
                 "value".to_string()
             )))
         );
+    }
+
+    #[test]
+    fn test_parse_number_followed_by_words() {
+        for (input, expected) in [
+            ("key=1 x", "1 x"),
+            (
+                "key=2026 year to date through 2026-12-27",
+                "2026 year to date through 2026-12-27",
+            ),
+            ("key=1.5\tx", "1.5\tx"),
+        ] {
+            let result = OverrideParser::parse(input).unwrap();
+            assert_eq!(
+                result.value,
+                Some(OverrideValue::Element(ParsedElement::String(
+                    expected.to_string()
+                ))),
+                "{input}"
+            );
+        }
     }
 
     #[test]
