@@ -26,13 +26,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from omegaconf import DictConfig, OmegaConf
-
 from lerna.core.config_store import ConfigStore
 from lerna.core.override_parser.overrides_parser import OverridesParser
 from lerna.core.override_parser.types import Override
 from lerna.core.utils import JobReturn
 from lerna.errors import HydraException
+from lerna.omegaconf import DictConfig, OmegaConf
 from lerna.plugins.launcher import Launcher
 from lerna.plugins.sweeper import Sweeper
 from lerna.types import HydraContext, TaskFunction

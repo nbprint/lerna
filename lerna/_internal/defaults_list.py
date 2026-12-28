@@ -8,8 +8,6 @@ from dataclasses import dataclass, field
 from textwrap import dedent
 from typing import Any, NoReturn
 
-from omegaconf import DictConfig, ListConfig, OmegaConf
-
 from lerna import MissingConfigException
 from lerna._internal.config_repository import IConfigRepository
 from lerna._internal.omegaconf_compat import _HAS_MISSING_LITERALS, _matches_deletion
@@ -27,6 +25,7 @@ from lerna.core.object_type import ObjectType
 from lerna.core.override_parser.overrides_parser import OverridesParser
 from lerna.core.override_parser.types import ListOperationType, Override, OverrideType, ValueType
 from lerna.errors import ConfigCompositionException
+from lerna.omegaconf import DictConfig, ListConfig, OmegaConf
 
 # Try to import Rust bindings
 try:

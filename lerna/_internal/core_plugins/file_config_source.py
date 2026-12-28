@@ -2,9 +2,9 @@
 import os
 
 import yaml
-from omegaconf import OmegaConf
 
 from lerna.core.object_type import ObjectType
+from lerna.omegaconf import OmegaConf
 from lerna.plugins.config_source import ConfigLoadError, ConfigResult, ConfigSource
 
 # Try to import Rust module for fast YAML parsing

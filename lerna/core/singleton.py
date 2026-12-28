@@ -2,7 +2,7 @@
 from copy import deepcopy
 from typing import Any, ClassVar
 
-from omegaconf.basecontainer import BaseContainer
+from lerna.omegaconf import BaseContainer
 
 
 class Singleton(type):

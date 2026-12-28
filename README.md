@@ -402,6 +402,23 @@ Lerna requires OmegaConf (same as Hydra):
 pip install lerna omegaconf
 ```
 
+### OmegaConf implementation
+
+Lerna also has its own implementation of OmegaConf in Rust. The environment variable `LERNA_OMEGACONF` selects which one Lerna uses for its configs:
+
+| Value    | Implementation                               |
+| -------- | -------------------------------------------- |
+| `python` | The `omegaconf` package                      |
+| `rust`   | The implementation in Lerna's Rust extension |
+
+Without the variable, Lerna uses the `omegaconf` package. On Emscripten (Pyodide) the default is the Rust implementation, and the `omegaconf` package is not installed as a dependency there.
+
+The Rust implementation is experimental. Composing configs works with it, but most of `instantiate` beyond plain targets and arguments does not yet. Code that should work with either implementation imports the classes from `lerna.omegaconf`:
+
+```python
+from lerna.omegaconf import DictConfig, OmegaConf
+```
+
 ## Performance
 
 | Operation            | Hydra    | Lerna | Speedup |

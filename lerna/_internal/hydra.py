@@ -8,9 +8,6 @@ from collections import defaultdict
 from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Any
 
-from omegaconf import MISSING, Container, DictConfig, ListConfig, OmegaConf, flag_override
-from omegaconf.errors import InterpolationToMissingValueError
-
 from lerna._internal.execution_policy import _get_active_execution_whitelist
 from lerna._internal.utils import get_column_widths, run_and_report
 from lerna.core.config_loader import ConfigLoader
@@ -28,6 +25,7 @@ from lerna.core.utils import (
     simple_stdout_log_config,
 )
 from lerna.errors import ConfigCompositionException
+from lerna.omegaconf import MISSING, Container, DictConfig, InterpolationToMissingValueError, ListConfig, OmegaConf, flag_override
 from lerna.plugins.completion_plugin import CompletionPlugin
 from lerna.plugins.config_source import ConfigSource
 from lerna.plugins.launcher import Launcher

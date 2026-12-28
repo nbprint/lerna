@@ -5,10 +5,10 @@ from importlib import import_module, resources
 from typing import Any
 
 import yaml
-from omegaconf import OmegaConf
 
 from lerna._internal.core_plugins.pkg_helper import find_package_dir
 from lerna.core.object_type import ObjectType
+from lerna.omegaconf import OmegaConf
 from lerna.plugins.config_source import ConfigLoadError, ConfigResult, ConfigSource
 
 # Try to import Rust module for fast YAML parsing

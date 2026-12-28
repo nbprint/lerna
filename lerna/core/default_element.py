@@ -5,11 +5,9 @@ from re import Pattern
 from textwrap import dedent
 from typing import Optional, Union
 
-from omegaconf import AnyNode, DictConfig, OmegaConf
-from omegaconf.errors import InterpolationResolutionError
-
 from lerna._internal.omegaconf_compat import _HAS_MISSING_LITERALS, _is_missing_value
 from lerna.errors import ConfigCompositionException
+from lerna.omegaconf import AnyNode, DictConfig, InterpolationResolutionError, OmegaConf
 
 _defaults_list_interpolation_pattern: Pattern[str] = re.compile(r"\${\s*([^{}]*?)\s*}")
 _legacy_interpolation_pattern: Pattern[str] = re.compile(r"\${defaults\.\d+\.")

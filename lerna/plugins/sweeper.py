@@ -7,8 +7,7 @@ from abc import abstractmethod
 from collections.abc import Sequence
 from typing import Any
 
-from omegaconf import DictConfig
-
+from lerna.omegaconf import DictConfig
 from lerna.types import HydraContext, TaskFunction
 
 from .launcher import Launcher

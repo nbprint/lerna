@@ -2,7 +2,9 @@
 //! The node API of omegaconf that works on any node of a config: its parent, its
 //! key, its raw value, its metadata and its flags.
 
-use pyo3::exceptions::{PyAttributeError, PyIndexError, PyKeyError, PyTypeError};
+use pyo3::exceptions::{
+    PyAttributeError, PyIndexError, PyKeyError, PyTypeError, PyValueError,
+};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyString};
 
@@ -145,6 +147,31 @@ pub(crate) fn raw_item(
     }
 }
 
+/// Flag names with their values. `names` is a name or a list of names, and `values`
+/// a value for all of them or a list with one value per name.
+pub(crate) fn flag_pairs(
+    names: &Bound<'_, PyAny>,
+    values: &Bound<'_, PyAny>,
+) -> PyResult<Vec<(String, Option<bool>)>> {
+    let names: Vec<String> = match names.cast::<PyString>() {
+        Ok(name) => vec![name.to_cow()?.into_owned()],
+        Err(_) => names.extract()?,
+    };
+    let mut values: Vec<Option<bool>> = match values.extract::<Option<bool>>() {
+        Ok(value) => vec![value],
+        Err(_) => values.extract()?,
+    };
+    if values.len() == 1 {
+        values = vec![values[0]; names.len()];
+    }
+    if names.len() != values.len() {
+        return Err(PyValueError::new_err(
+            "flags and values must have the same length",
+        ));
+    }
+    Ok(names.into_iter().zip(values).collect())
+}
+
 /// Set one flag, or several with a list of names and a list of values.
 pub(crate) fn set_flag(
     py: Python<'_>,
@@ -153,18 +180,7 @@ pub(crate) fn set_flag(
     flags: &Bound<'_, PyAny>,
     values: &Bound<'_, PyAny>,
 ) -> PyResult<()> {
-    let pairs: Vec<(String, Option<bool>)> = if flags.is_instance_of::<PyString>() {
-        vec![(flags.extract()?, values.extract()?)]
-    } else {
-        let names: Vec<String> = flags.extract()?;
-        let values: Vec<Option<bool>> = values.extract()?;
-        if names.len() != values.len() {
-            return Err(PyTypeError::new_err(
-                "flags and values must have the same length",
-            ));
-        }
-        names.into_iter().zip(values).collect()
-    };
+    let pairs = flag_pairs(flags, values)?;
     write(py, tree, |cfg| {
         for (name, value) in &pairs {
             cfg.set_flag(id, name, *value);

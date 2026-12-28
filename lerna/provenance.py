@@ -2,11 +2,9 @@ import copy
 from dataclasses import dataclass, field
 from typing import Any, cast
 
-from omegaconf import DictConfig, ListConfig, OmegaConf
-from omegaconf.errors import OmegaConfBaseException
-
 from lerna.core.default_element import ResultDefault
 from lerna.core.override_parser.types import ListOperationType, Override
+from lerna.omegaconf import DictConfig, ListConfig, OmegaConf, OmegaConfBaseException
 from lerna.plugins.config_source import ConfigResult, ConfigSource
 
 

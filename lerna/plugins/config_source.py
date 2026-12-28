@@ -4,11 +4,10 @@ import re
 from abc import abstractmethod
 from dataclasses import dataclass
 
-from omegaconf import Container
-
 from lerna.core.default_element import InputDefault
 from lerna.core.object_type import ObjectType
 from lerna.errors import HydraException
+from lerna.omegaconf import Container
 from lerna.plugins.plugin import Plugin
 
 try:

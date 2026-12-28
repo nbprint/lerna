@@ -2,7 +2,6 @@
 //! Context managers that change the flags of a config for the length of a block.
 
 use pyo3::prelude::*;
-use pyo3::types::PyString;
 
 /// Temporarily set flags on a config: `with flag_override(cfg, "struct", False): ...`
 ///
@@ -33,13 +32,7 @@ impl PyFlagOverride {
         names: &Bound<'_, PyAny>,
         values: &Bound<'_, PyAny>,
     ) -> PyResult<Self> {
-        let flags = if names.is_instance_of::<PyString>() {
-            vec![(names.extract()?, values.extract()?)]
-        } else {
-            let names: Vec<String> = names.extract()?;
-            let values: Vec<Option<bool>> = values.extract()?;
-            names.into_iter().zip(values).collect()
-        };
+        let flags = super::node::flag_pairs(names, values)?;
         Ok(Self {
             config,
             flags,

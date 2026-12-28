@@ -3,7 +3,10 @@ import copy
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 
-from omegaconf import (
+from lerna.core.config_search_path import ConfigSearchPath
+from lerna.core.object_type import ObjectType
+from lerna.errors import ConfigCompositionException
+from lerna.omegaconf import (
     Container,
     DictConfig,
     ListConfig,
@@ -12,10 +15,6 @@ from omegaconf import (
     open_dict,
     read_write,
 )
-
-from lerna.core.config_search_path import ConfigSearchPath
-from lerna.core.object_type import ObjectType
-from lerna.errors import ConfigCompositionException
 from lerna.plugins.config_source import ConfigResult, ConfigSource
 
 from ..core.default_element import ConfigDefault, GroupDefault, InputDefault, PatchDefault

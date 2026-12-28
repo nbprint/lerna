@@ -5,12 +5,11 @@ import sys
 from dataclasses import dataclass
 from typing import Any
 
-from omegaconf import DictConfig, OmegaConf
-
 from lerna._internal.deprecation_warning import deprecation_warning
 from lerna.core.object_type import ObjectType
 from lerna.core.singleton import Singleton
 from lerna.errors import Hydra15MigrationWarning
+from lerna.omegaconf import DictConfig, OmegaConf
 from lerna.plugins.config_source import ConfigLoadError
 
 # Import Rust ConfigStore

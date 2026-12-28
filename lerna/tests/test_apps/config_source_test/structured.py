@@ -2,9 +2,8 @@
 from dataclasses import dataclass
 from typing import Any
 
-from omegaconf import MISSING
-
 from lerna.core.config_store import ConfigStore
+from lerna.omegaconf import MISSING
 
 
 @dataclass

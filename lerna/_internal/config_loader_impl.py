@@ -8,16 +8,6 @@ from collections.abc import MutableSequence
 from textwrap import dedent
 from typing import Any, NoReturn
 
-from omegaconf import Container, DictConfig, ListConfig, OmegaConf, flag_override, open_dict
-from omegaconf._utils import _get_value, split_key
-from omegaconf.errors import (
-    ConfigAttributeError,
-    ConfigKeyError,
-    MissingMandatoryValue,
-    OmegaConfBaseException,
-)
-from omegaconf.omegaconf import _select_one
-
 from lerna._internal.config_repository import (
     CachingConfigRepository,
     ConfigRepository,
@@ -35,6 +25,21 @@ from lerna.core.override_parser.overrides_parser import OverridesParser
 from lerna.core.override_parser.types import ListExtensionOverrideValue, ListOperationType, Override, OverrideType, ValueType
 from lerna.core.utils import JobRuntime
 from lerna.errors import ConfigCompositionException, HydraException, MissingConfigException, OverrideParseException
+from lerna.omegaconf import (
+    ConfigAttributeError,
+    ConfigKeyError,
+    Container,
+    DictConfig,
+    ListConfig,
+    MissingMandatoryValue,
+    OmegaConf,
+    OmegaConfBaseException,
+    _get_value,
+    _select_one,
+    flag_override,
+    open_dict,
+    split_key,
+)
 from lerna.plugins.config_source import ConfigLoadError, ConfigResult, ConfigSource
 from lerna.provenance import CompositionResult, _CompositionTracker
 from lerna.types import RunMode

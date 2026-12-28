@@ -239,7 +239,8 @@ pub(crate) fn leaf_to_py(py: Python<'_>, cfg: &Config, id: NodeId) -> PyResult<P
 /// The name a dict key is stored under and, for a key that is not a string, the key.
 pub(crate) fn key_of(key: &Bound<'_, PyAny>) -> PyResult<(String, Option<ConfigValue>)> {
     if let Ok(name) = key.cast::<PyString>() {
-        return Ok((name.to_string(), None));
+        // The content of the string, which is not what str() gives for a string enum.
+        return Ok((name.to_cow()?.into_owned(), None));
     }
     let typed = if key.is_instance_of::<PyBool>() {
         ConfigValue::Bool(key.extract()?)

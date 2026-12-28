@@ -11,12 +11,12 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from omegaconf import DictConfig, OmegaConf
 from pytest import mark, param, raises
 
 from lerna import TaskFunction
 from lerna._internal.omegaconf_compat import _register_resolver
 from lerna.errors import HydraException
+from lerna.omegaconf import DictConfig, OmegaConf
 from lerna.test_utils.test_utils import (
     TSweepRunner,
     integration_test,

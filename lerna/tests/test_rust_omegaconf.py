@@ -818,6 +818,10 @@ NODE_CONFIG = {
 }
 
 
+class StrKey(str, enum.Enum):
+    B = "b"
+
+
 def _node_cases() -> list:
     def on(path: list, case: Any) -> Any:
         def run(api: Any) -> Any:
@@ -891,6 +895,13 @@ def _node_cases() -> list:
 
         return run
 
+    def several_flags(api: Any) -> Any:
+        cfg = api.OmegaConf.create({"a": 1})
+        same = cfg._set_flag(["readonly", "struct"], True) == cfg
+        with api.flag_override(cfg, ["readonly", "struct"], False):
+            inside = cfg._get_flag("readonly"), cfg._get_flag("struct")
+        return same, inside, cfg._get_flag("readonly"), cfg._get_flag("struct")
+
     cases = {
         "leaf_value": on(["a"], lambda oc, cfg, node: node._get_node("b")._value()),
         "leaf_state": on(
@@ -948,6 +959,8 @@ def _node_cases() -> list:
                 node.l._get_flag("struct"),
             ),
         ),
+        "one_value_for_several_flags": several_flags,
+        "string_enum_key": on(["a"], lambda oc, cfg, node: (StrKey.B in node, node[StrKey.B], node.get(StrKey.B), node._get_node(StrKey.B)._value())),
         "reparented": reparented,
         "detached": detached,
         "inherits_flags": inherits_flags,

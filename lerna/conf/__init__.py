@@ -2,9 +2,8 @@
 from dataclasses import dataclass, field
 from typing import Any
 
-from omegaconf import MISSING
-
 from lerna.core.config_store import ConfigStore
+from lerna.omegaconf import MISSING
 from lerna.types import RunMode
 
 
