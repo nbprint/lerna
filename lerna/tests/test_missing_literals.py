@@ -151,24 +151,9 @@ def test_interpolation_preserves_static_missing_suffix(default_type) -> None:
         "interpolated",
         "absolute_interpolated",
         "options",
-        param(
-            "embedded_group",
-            marks=mark.xfail(
-                strict=True,
-                reason=(
-                    "Lerna does not split a qualified group choice into group and name, "
-                    "so the last segment of prefix/${db} loses its literal identity"
-                ),
-            ),
-        ),
+        "embedded_group",
         "embedded_config",
-        param(
-            "chained",
-            marks=mark.xfail(
-                strict=True,
-                reason="The chain starts from prefix/${db}, which fails as in the embedded_group case",
-            ),
-        ),
+        "chained",
     ],
 )
 @mark.usefixtures("hydra_restore_singletons")
