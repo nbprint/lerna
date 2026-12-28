@@ -1,8 +1,6 @@
 # Copyright (c) Facebook, Inc. and its affiliates. All Rights Reserved
 import os
 
-import yaml
-
 from lerna.core.object_type import ObjectType
 from lerna.omegaconf import OmegaConf
 from lerna.plugins.config_source import ConfigLoadError, ConfigResult, ConfigSource
@@ -49,18 +47,12 @@ class FileConfigSource(ConfigSource):
                         raw_config = {}
                     cfg = OmegaConf.create(raw_config)
                 except Exception:  # noqa: BLE001
-                    # Fall back to Python YAML parser on errors
+                    # OmegaConf reads what Rust cannot, such as integers outside 64 bits, and reports errors as Hydra does
                     f.seek(0)
-                    raw = yaml.safe_load(f)
-                    if raw is None:
-                        raw = {}
-                    cfg = OmegaConf.create(raw)
+                    cfg = OmegaConf.load(f)
             else:
                 f.seek(0)
-                raw = yaml.safe_load(f)
-                if raw is None:
-                    raw = {}
-                cfg = OmegaConf.create(raw)
+                cfg = OmegaConf.load(f)
 
             return ConfigResult(
                 config=cfg,
