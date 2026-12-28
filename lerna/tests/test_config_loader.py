@@ -7,6 +7,7 @@ from typing import Any
 from pytest import mark, param, raises, warns
 
 from lerna._internal.config_loader_impl import ConfigLoaderImpl
+from lerna._internal.omegaconf_compat import _register_resolver
 from lerna._internal.utils import create_config_search_path
 from lerna.core.config_store import ConfigStore, ConfigStoreWithProvider
 from lerna.core.override_parser.overrides_parser import OverridesParser
@@ -16,7 +17,7 @@ from lerna.errors import (
     HydraException,
     MissingConfigException,
 )
-from lerna.omegaconf import MISSING, OmegaConf, ValidationError, open_dict
+from lerna.omegaconf import MISSING, InterpolationResolutionError, OmegaConf, ValidationError, open_dict
 from lerna.plugins.config_source import ConfigLoadError
 from lerna.test_utils.test_utils import chdir_hydra_root
 from lerna.tests.instantiate import UserGroup
@@ -850,3 +851,157 @@ def test_hydra_choices(config: str, overrides: Any, expected_choices: Any) -> No
 
     cfg = config_loader.load_configuration(config_name=config, overrides=overrides, run_mode=RunMode.RUN)
     assert cfg.hydra.runtime.choices == expected_choices
+
+
+def test_hydra_override_dirname_resolver_defaults(
+    hydra_restore_singletons: Any,
+) -> None:
+    setup_globals()
+    config_loader = ConfigLoaderImpl(config_search_path=create_config_search_path("lerna/test_utils/configs"))
+
+    cfg = config_loader.load_configuration(
+        config_name="config.yaml",
+        overrides=["+b=2", "+a=1"],
+        run_mode=RunMode.RUN,
+    )
+    with open_dict(cfg.hydra.sweep):
+        cfg.hydra.sweep.subdir = "${hydra_override_dirname:}"
+
+    assert OmegaConf.select(cfg, "hydra.sweep.subdir") == "+a=1,+b=2"
+
+
+def test_hydra_override_dirname_resolver_options(
+    hydra_restore_singletons: Any,
+) -> None:
+    setup_globals()
+    config_loader = ConfigLoaderImpl(config_search_path=create_config_search_path("lerna/test_utils/configs"))
+
+    cfg = config_loader.load_configuration(
+        config_name="config.yaml",
+        overrides=["+b=2", "+a=1", "+seed=123"],
+        run_mode=RunMode.RUN,
+    )
+    with open_dict(cfg.hydra.sweep):
+        cfg.hydra.sweep.subdir = "${hydra_override_dirname:{kv_sep: '-', item_sep: '/', exclude_keys: [seed]}}"
+
+    assert OmegaConf.select(cfg, "hydra.sweep.subdir") == "+a-1/+b-2"
+
+
+@mark.parametrize(
+    ("options", "expected_error"),
+    [
+        param("{kv_sep: 1}", "hydra_override_dirname kv_sep must be a string"),
+        param("{item_sep: 1}", "hydra_override_dirname item_sep must be a string"),
+        param(
+            "{exclude_keys: seed}",
+            "hydra_override_dirname exclude_keys must be a list",
+        ),
+        param(
+            "{exclude_keys: [seed, 1]}",
+            "hydra_override_dirname exclude_keys must contain strings",
+        ),
+        param(
+            "{element_resolver: 1}",
+            "hydra_override_dirname element_resolver must be a string",
+        ),
+    ],
+)
+def test_hydra_override_dirname_resolver_validates_options(hydra_restore_singletons: Any, options: str, expected_error: str) -> None:
+    setup_globals()
+    config_loader = ConfigLoaderImpl(config_search_path=create_config_search_path("lerna/test_utils/configs"))
+
+    cfg = config_loader.load_configuration(
+        config_name="config.yaml",
+        overrides=["+a=1"],
+        run_mode=RunMode.RUN,
+    )
+    with open_dict(cfg.hydra.sweep):
+        cfg.hydra.sweep.subdir = f"${{hydra_override_dirname:{options}}}"
+
+    with raises(InterpolationResolutionError, match=re.escape(expected_error)):
+        OmegaConf.select(cfg, "hydra.sweep.subdir")
+
+
+def test_hydra_override_dirname_resolver_options_from_config_node(
+    hydra_restore_singletons: Any,
+) -> None:
+    setup_globals()
+    config_loader = ConfigLoaderImpl(config_search_path=create_config_search_path("lerna/test_utils/configs"))
+
+    cfg = config_loader.load_configuration(
+        config_name="config.yaml",
+        overrides=["+b=2", "+a=1", "+seed=123"],
+        run_mode=RunMode.RUN,
+    )
+    with open_dict(cfg.hydra.sweep):
+        cfg.hydra.sweep.override_dirname_options = {
+            "kv_sep": "-",
+            "item_sep": "/",
+            "exclude_keys": ["seed"],
+        }
+        cfg.hydra.sweep.subdir = "${hydra_override_dirname:${hydra.sweep.override_dirname_options}}"
+
+    assert OmegaConf.select(cfg, "hydra.sweep.subdir") == "+a-1/+b-2"
+
+
+def test_hydra_override_dirname_resolver_element_resolver(
+    hydra_restore_singletons: Any,
+) -> None:
+    setup_globals()
+    try:
+        _register_resolver(
+            "pathsafe",
+            lambda value: str(value).replace("/", "_").replace("\\", "_"),
+            replace=True,
+        )
+        config_loader = ConfigLoaderImpl(config_search_path=create_config_search_path("lerna/test_utils/configs"))
+
+        cfg = config_loader.load_configuration(
+            config_name="config.yaml",
+            overrides=["+models/temporal_nets=net2", "+seed=123"],
+            run_mode=RunMode.RUN,
+        )
+        with open_dict(cfg.hydra.sweep):
+            cfg.hydra.sweep.subdir = "${hydra_override_dirname:{item_sep: '/', element_resolver: pathsafe}}"
+
+        assert OmegaConf.select(cfg, "hydra.sweep.subdir") == "+models_temporal_nets=net2/+seed=123"
+    finally:
+        OmegaConf.clear_resolver("pathsafe")
+
+
+def test_hydra_job_override_dirname_uses_resolver(
+    hydra_restore_singletons: Any,
+) -> None:
+    setup_globals()
+    config_loader = ConfigLoaderImpl(config_search_path=create_config_search_path("lerna/test_utils/configs"))
+
+    cfg = config_loader.load_configuration(
+        config_name="config.yaml",
+        overrides=["+x=1"],
+        run_mode=RunMode.RUN,
+    )
+
+    assert "_override_dirname" not in cfg.hydra.job
+    assert cfg.hydra.job.override_dirname == "+x=1"
+
+
+def test_hydra_job_override_dirname_uses_legacy_options(
+    hydra_restore_singletons: Any,
+) -> None:
+    setup_globals()
+    config_loader = ConfigLoaderImpl(config_search_path=create_config_search_path("lerna/test_utils/configs"))
+
+    cfg = config_loader.load_configuration(
+        config_name="config.yaml",
+        overrides=[
+            "+a.b=2",
+            "+x=1",
+            "+seed=123",
+            "hydra.job.config.override_dirname.kv_sep='-'",
+            "hydra.job.config.override_dirname.item_sep=/",
+            "hydra.job.config.override_dirname.exclude_keys=[seed]",
+        ],
+        run_mode=RunMode.RUN,
+    )
+
+    assert cfg.hydra.job.override_dirname == "+a.b-2/+x-1"

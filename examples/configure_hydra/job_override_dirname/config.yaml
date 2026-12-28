@@ -1,7 +1,7 @@
 hydra:
   sweep:
     dir: multirun
-    subdir: ${hydra.job.override_dirname}/seed=${seed}
+    subdir: ${hydra_override_dirname:}/seed=${seed}
   job:
     config:
       override_dirname:
