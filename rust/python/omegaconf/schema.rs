@@ -171,6 +171,37 @@ fn type_spec(hint: &Bound<'_, PyAny>) -> PyResult<TypeSpec> {
     })
 }
 
+/// The type of the root of a config created with `ref_type`, `element_type` and
+/// `is_optional`, for a dict or a list.
+pub(crate) fn root_spec(
+    py: Python<'_>,
+    ref_type: Option<&Bound<'_, PyAny>>,
+    element_type: Option<&Bound<'_, PyAny>>,
+    is_optional: bool,
+    list: bool,
+) -> PyResult<TypeSpec> {
+    let described = |tp: &Bound<'_, PyAny>| {
+        type_spec(&helper(py)?.call_method1("hint", (tp,)).map_err(invalid)?)
+    };
+    let container = |element: TypeSpec| {
+        let element = Box::new(element);
+        TypeSpec::required(if list {
+            Type::List(element)
+        } else {
+            Type::Dict(element)
+        })
+    };
+    let mut spec = match ref_type.map(described).transpose()? {
+        Some(spec) if !matches!(spec.ty, Type::Any) => spec,
+        _ => container(match element_type {
+            Some(element) => described(element)?,
+            None => TypeSpec::any(),
+        }),
+    };
+    spec.optional = is_optional;
+    Ok(spec)
+}
+
 /// The value of each field of a class or an instance.
 fn field_values(obj: &Bound<'_, PyAny>) -> PyResult<Vec<(String, Input)>> {
     let values: Vec<(String, Bound<'_, PyAny>)> = helper(obj.py())?

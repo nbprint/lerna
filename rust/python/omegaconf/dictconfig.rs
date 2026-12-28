@@ -1,21 +1,20 @@
 // Copyright (c) Lerna Contributors. All Rights Reserved
 //! PyDictConfig - Python bindings for a dict node of a config
 
+use std::collections::HashMap;
+
 use pyo3::exceptions::{PyAttributeError, PyKeyError, PyTypeError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyIterator, PyList, PyTuple};
 
-use lerna::config::{ConfigDict, ConfigValue};
-use lerna::omegaconf::{
-    Config, ErrorKind, Input, ListMergeMode, NodeId, ObjectType, TypeSpec,
-};
+use lerna::omegaconf::{Config, ErrorKind, ListMergeMode, NodeId, ObjectType};
 
 use super::copy::{deep_copy, reduce};
 use super::node::raw_item;
-use super::omegaconf::to_config;
+use super::omegaconf::{construct, to_config};
 use super::{
     allows_objects, equals, key_of, locate, read, resolved_to_py,
-    schema::{to_input, to_input_with}, to_py_err, write,
+    schema::to_input_with, to_py_err, write,
     MissingMandatoryValue, PyContainer, PyTree,
 };
 
@@ -75,16 +74,16 @@ impl PyDictConfig {
 #[pymethods]
 impl PyDictConfig {
     #[new]
-    #[pyo3(signature = (content=None))]
+    #[pyo3(signature = (content=None, *, ref_type=None, element_type=None, is_optional=true, flags=None))]
     fn new(
         py: Python<'_>,
         content: Option<&Bound<'_, PyAny>>,
+        ref_type: Option<&Bound<'_, PyAny>>,
+        element_type: Option<&Bound<'_, PyAny>>,
+        is_optional: bool,
+        flags: Option<HashMap<String, bool>>,
     ) -> PyResult<PyClassInitializer<Self>> {
-        let value = match content {
-            Some(content) => to_input(content)?,
-            None => Input::Value(ConfigValue::Dict(ConfigDict::new())),
-        };
-        let cfg = Config::from_input(&TypeSpec::any(), &value).map_err(to_py_err)?;
+        let cfg = construct(py, content, ref_type, element_type, is_optional, flags, false)?;
         let id = cfg.root();
         if !cfg.is_dict(id) {
             return Err(super::ValidationError::new_err(
