@@ -71,7 +71,15 @@ class Overrides:
 
     deletions: dict[str, Deletion]
 
-    def __init__(self, repo: IConfigRepository, overrides_list: list[Override]) -> None:
+    # Override keys that also select a group default by the group it is written with
+    written_keys: set[str]
+    known_written_keys: set[str]
+    written_keys_of_overrides: dict[str, str]
+
+    def __init__(self, repo: IConfigRepository, overrides_list: list[Override], written_keys: set[str] | None = None) -> None:
+        self.written_keys = written_keys or set()
+        self.known_written_keys = set()
+        self.written_keys_of_overrides = {}
         self.override_choices = {}
         self.override_metadata = {}
         self.append_group_defaults = []
@@ -325,6 +333,27 @@ class Overrides:
                 containing_config_path=parent_config_path,
                 relative_key=default.get_relative_override_key(),
             )
+
+    def restore_written_group(self, default: GroupDefault) -> bool:
+        """Give the default the group it is written with if an override uses the key of that group."""
+        written = copy.copy(default)
+        written.restore_shorthand()
+        key = written.get_override_key()
+        if default.override:
+            self.written_keys_of_overrides[default.get_override_key()] = key
+        else:
+            self.known_written_keys.add(key)
+        if default.original_group is None or key not in self.written_keys:
+            return False
+        default.restore_shorthand()
+        return True
+
+    def unmatched_written_keys(self) -> set[str]:
+        """The keys of unused overrides and deletions that match the group with which a default is written."""
+        unused = {key for key, meta in self.override_metadata.items() if not meta.used}
+        unused |= {self.written_keys_of_overrides[key] for key in unused if key in self.written_keys_of_overrides}
+        unused |= {key for key, deletion in self.deletions.items() if not deletion.used}
+        return unused & self.known_written_keys
 
     def is_overridden(
         self,
@@ -862,6 +891,8 @@ def _create_defaults_tree_impl(
             d.update_parent(root.node.parent_base_dir, root.node.get_package())
             children.append(d)
         else:
+            restored = isinstance(d, GroupDefault) and overrides.restore_written_group(d)
+
             if d.is_override():
                 assert isinstance(d, GroupDefault)
                 overrides.add_override(parent.get_config_path(), d)
@@ -874,6 +905,9 @@ def _create_defaults_tree_impl(
                 overrides.override_default_option(d)
 
             _validate_paths(d, parent)
+
+            if restored and isinstance(d, GroupDefault) and not overrides.is_deleted(d):
+                d.normalize_shorthand()
 
             if isinstance(d, GroupDefault) and d.is_options():
                 # overriding may change from options to name
@@ -1055,16 +1089,26 @@ def create_defaults_list(
     """
     # Use Python implementation for defaults list
     # Config composition is accelerated by Rust in _try_rust_compose()
-    overrides = Overrides(repo=repo, overrides_list=overrides_list)
-    defaults, tree = _create_defaults_list(
-        repo,
-        config_name,
-        overrides,
-        prepend_hydra=prepend_hydra,
-        skip_missing=skip_missing,
-    )
-    overrides.ensure_overrides_used()
-    overrides.ensure_deletions_used()
+    written_keys: set[str] = set()
+    while True:
+        overrides = Overrides(repo=repo, overrides_list=overrides_list, written_keys=written_keys)
+        try:
+            defaults, tree = _create_defaults_list(
+                repo,
+                config_name,
+                overrides,
+                prepend_hydra=prepend_hydra,
+                skip_missing=skip_missing,
+            )
+            overrides.ensure_overrides_used()
+            overrides.ensure_deletions_used()
+            break
+        except ConfigCompositionException:
+            # Hydra stops here. With `foo: bar/baz`, Lerna also accepts an override of `foo`, not only of `foo/bar`.
+            unmatched = overrides.unmatched_written_keys() - written_keys
+            if not unmatched:
+                raise
+            written_keys = written_keys | unmatched
     return DefaultsList(
         defaults=defaults,
         config_overrides=overrides.config_overrides,
@@ -1078,7 +1122,7 @@ def _has_normalized_ancestor(tree: DefaultsTreeNode) -> GroupDefault | None:
     curr: DefaultsTreeNode | None = tree
     while curr is not None:
         node = curr.node
-        if isinstance(node, GroupDefault) and node.normalized_shorthand:
+        if isinstance(node, GroupDefault) and node.original_group is not None:
             return node
         curr = curr.parent
     return None
@@ -1094,7 +1138,7 @@ def _get_old_path(tree: DefaultsTreeNode) -> str:
 
     parent_base_dir = ""
     for node in reversed(nodes):
-        if isinstance(node, GroupDefault) and node.normalized_shorthand:
+        if isinstance(node, GroupDefault) and node.original_group is not None:
             node.group = node.original_group
         node.parent_base_dir = parent_base_dir
         parent_base_dir = "" if node.is_virtual() else node.get_group_path()

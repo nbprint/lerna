@@ -1,7 +1,11 @@
 # Copyright (c) Facebook, Inc. and its affiliates. All Rights Reserved
-from pytest import raises
+import re
+from pathlib import Path
+from typing import Any
 
-from lerna import compose, initialize
+from pytest import fixture, mark, param, raises
+
+from lerna import compose, initialize, initialize_config_dir
 from lerna._internal.defaults_list import create_defaults_list
 from lerna.core.plugins import Plugins
 from lerna.errors import ConfigCompositionException
@@ -104,3 +108,61 @@ def test_slash_normalization_compose_deferred_interpolation() -> None:
         cfg = compose(config_name="deferred_interpolation")
         assert cfg.group_a.sub_group.x == 42
         assert cfg.group_a.sub_group.y == 100
+
+
+@fixture
+def compose_app(tmp_path: Path, hydra_restore_singletons: Any) -> Any:
+    """Compose a config with the given Defaults List. The options of ``out`` come from two providers."""
+
+    def run(defaults: str, overrides: list[str]) -> Any:
+        for option in ("plain", "one/a", "one/b", "two/a"):
+            path = tmp_path / "out" / f"{option}.yaml"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(f"option: {option}\n", encoding="utf-8")
+        (tmp_path / "nested.yaml").write_text("defaults:\n  - out: one/a\n", encoding="utf-8")
+        (tmp_path / "config.yaml").write_text(f"defaults: {defaults}\n", encoding="utf-8")
+        with initialize_config_dir(str(tmp_path)):
+            return compose("config", overrides)
+
+    return run
+
+
+@mark.parametrize(
+    "defaults,overrides,expected",
+    [
+        param("[out: one/a]", ["out/one=b"], {"out": {"one": {"option": "one/b"}}}, id="normalized_key"),
+        param("[out: one/a]", ["out=one/b"], {"out": {"one": {"option": "one/b"}}}, id="written_key"),
+        param("[out: one/a]", ["out=two/a"], {"out": {"two": {"option": "two/a"}}}, id="other_provider"),
+        param("[out: one/a]", ["out=plain"], {"out": {"option": "plain"}}, id="option_without_slash"),
+        param("[out@x: one/a]", ["out@x=two/a"], {"x": {"option": "two/a"}}, id="package"),
+        param("[nested]", ["out=two/a"], {"out": {"two": {"option": "two/a"}}}, id="nested"),
+        param("[out: one/missing]", ["out=one/b"], {"out": {"one": {"option": "one/b"}}}, id="missing_default"),
+        param("[out: one/a]", ["~out"], {}, id="delete"),
+        param("[out: one/a]", ["~out=one/a"], {}, id="delete_choice"),
+        param("[out: one/a, override out: two/a]", [], {"out": {"two": {"option": "two/a"}}}, id="defaults_list_override"),
+        param("[out: one/a, override out: two/a]", ["out=plain"], {"out": {"option": "plain"}}, id="command_line_first"),
+        # Hydra composes this one: the key belongs to the default without a slash
+        param(
+            "[out: plain, out: one/a]",
+            ["out=two/a"],
+            {"out": {"option": "two/a", "one": {"option": "one/a"}}},
+            id="exact_key_first",
+        ),
+    ],
+)
+def test_override_by_written_group(compose_app: Any, defaults: str, overrides: list[str], expected: Any) -> None:
+    assert compose_app(defaults, overrides) == expected
+
+
+@mark.parametrize(
+    "defaults,overrides,message",
+    [
+        param("[out: one/a]", ["out=one/missing"], "Could not find 'out/one/missing'", id="missing_option"),
+        param("[out: one/a]", ["other=one/a"], "Could not override 'other'", id="unknown_group"),
+        param("[out: one/a]", ["~out=two/a"], "Could not delete 'out=two/a'", id="delete_other_choice"),
+        param("[override out: two/a]", ["+out=one/a"], "Invalid Defaults List override", id="override_without_target"),
+    ],
+)
+def test_override_by_written_group_errors(compose_app: Any, defaults: str, overrides: list[str], message: str) -> None:
+    with raises(ConfigCompositionException, match=re.escape(message)):
+        compose_app(defaults, overrides)
