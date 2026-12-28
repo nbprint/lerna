@@ -22,9 +22,10 @@ use std::cell::RefCell;
 use pyo3::create_exception;
 use pyo3::exceptions::{PyException, PyIndexError, PyKeyError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
+use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
 
-use lerna::config::{ConfigDict, ConfigValue};
+use lerna::config::{ConfigDict, ConfigValue, Opaque};
 use lerna::omegaconf::{
     Config, ErrorKind, NodeId, ObjectType, OmegaConfError, Resolved, Type, TypeSpec,
 };
@@ -103,11 +104,46 @@ pub struct PyTree {
     /// Set once the nodes of this tree have moved into another tree: that tree, and
     /// the offset that was added to the ids.
     moved: Option<(Py<PyTree>, usize)>,
+    /// Python values that lerna keeps with the config. A copy does not have them.
+    attributes: PyOnceLock<Py<PyDict>>,
 }
 
 impl PyTree {
     pub(crate) fn new(cfg: Config) -> Self {
-        Self { cfg, moved: None }
+        Self {
+            cfg,
+            moved: None,
+            attributes: PyOnceLock::new(),
+        }
+    }
+}
+
+/// The dict of Python values kept with a tree.
+pub(crate) fn attributes(py: Python<'_>, tree: &Py<PyTree>) -> PyResult<Py<PyDict>> {
+    // A resolver asks for them while its config is being read.
+    let tree = tree.bind(py).try_borrow()?;
+    Ok(tree
+        .attributes
+        .get_or_init(py, || PyDict::new(py).unbind())
+        .clone_ref(py))
+}
+
+/// Move the nodes of tree `source` into tree `target`, and return what is added to
+/// their ids.
+pub(crate) fn adopt(py: Python<'_>, target: &Py<PyTree>, source: &Py<PyTree>) -> PyResult<usize> {
+    let mut into = target.bind(py).try_borrow_mut()?;
+    let mut from = source.bind(py).try_borrow_mut()?;
+    let empty = Config::new(ConfigValue::Dict(Default::default())).map_err(to_py_err)?;
+    let offset = into.cfg.absorb(std::mem::replace(&mut from.cfg, empty));
+    from.moved = Some((target.clone_ref(py), offset));
+    Ok(offset)
+}
+
+/// The tree and the node of a DictConfig, a ListConfig or a ValueNode.
+pub(crate) fn node_of(obj: &Bound<'_, PyAny>) -> PyResult<(Py<PyTree>, NodeId)> {
+    match obj.cast::<node::PyValueNode>() {
+        Ok(node) => node.get().at(obj.py()),
+        Err(_) => view_of(obj),
     }
 }
 
@@ -311,6 +347,12 @@ pub(crate) fn is_vanilla_container(obj: &Bound<'_, PyAny>) -> bool {
 /// object. They are copied without resolving their interpolations. A config of the
 /// omegaconf package loses its types and flags.
 pub(crate) fn to_value(obj: &Bound<'_, PyAny>) -> PyResult<ConfigValue> {
+    to_value_with(obj, false)
+}
+
+/// [`to_value`] that, with `objects`, keeps a value of an unsupported type as it is.
+/// The caller passes whether the node that receives the value has `allow_objects`.
+pub(crate) fn to_value_with(obj: &Bound<'_, PyAny>, objects: bool) -> PyResult<ConfigValue> {
     let py = obj.py();
     if obj.is_none() {
         Ok(ConfigValue::Null)
@@ -325,7 +367,7 @@ pub(crate) fn to_value(obj: &Bound<'_, PyAny>) -> PyResult<ConfigValue> {
     } else if let Ok(dict) = obj.cast::<PyDict>() {
         let mut out = ConfigDict::new();
         for (key, value) in dict.iter() {
-            let value = to_value(&value)?;
+            let value = to_value_with(&value, objects)?;
             match key_of(&key)? {
                 (name, None) => out.insert(name, value),
                 (_, Some(typed)) => out.insert_typed(typed, value),
@@ -335,7 +377,7 @@ pub(crate) fn to_value(obj: &Bound<'_, PyAny>) -> PyResult<ConfigValue> {
     } else if obj.is_instance_of::<PyList>() || obj.is_instance_of::<PyTuple>() {
         let mut out = Vec::new();
         for item in obj.try_iter()? {
-            out.push(to_value(&item?)?);
+            out.push(to_value_with(&item?, objects)?);
         }
         Ok(ConfigValue::List(out))
     } else if let Ok((tree, id)) = view_of(obj) {
@@ -350,13 +392,29 @@ pub(crate) fn to_value(obj: &Bound<'_, PyAny>) -> PyResult<ConfigValue> {
             (obj,),
             Some(&kwargs),
         )?;
-        to_value(&plain)
+        to_value_with(&plain, objects)
+    } else if objects {
+        Ok(ConfigValue::Object(opaque(obj)?))
     } else {
         Err(ValidationError::new_err(format!(
             "Unsupported value type: {}",
             obj.get_type().name()?
         )))
     }
+}
+
+/// A Python object as a value that the core stores without looking inside it.
+pub(crate) fn opaque(obj: &Bound<'_, PyAny>) -> PyResult<Opaque> {
+    let name = obj.get_type().name()?.to_string();
+    Ok(Opaque::new(&name, obj.clone().unbind()))
+}
+
+/// Whether a node accepts values of unsupported types, through its `allow_objects`
+/// flag or that of an ancestor.
+pub(crate) fn allows_objects(py: Python<'_>, tree: &Py<PyTree>, id: NodeId) -> PyResult<bool> {
+    read(py, tree, |cfg| {
+        Ok(cfg.get_flag(id, "allow_objects") == Some(true))
+    })
 }
 
 /// Whether a config equals a dict, a list or another config. Interpolations are

@@ -6,8 +6,8 @@ use std::sync::Mutex;
 
 use crate::config::ConfigValue;
 
-use super::config::{Config, Content, NodeId, TypeSpec};
-use super::errors::Result;
+use super::config::{err, Config, Content, NodeId, TypeSpec};
+use super::errors::{ErrorKind, Result};
 use super::flags::Flags;
 
 impl Config {
@@ -103,6 +103,70 @@ impl Config {
     /// The flags set on a node itself, sorted by name.
     pub fn flags(&self, id: NodeId) -> Vec<(String, bool)> {
         self.node(id).flags.entries()
+    }
+
+    /// Make node `child` the item of dict or list `id` under `key`, as it is: it is
+    /// not copied and not checked against the type of the container. A list takes
+    /// an index up to its length. The item that was there keeps `id` as its parent.
+    pub fn put_node(&mut self, id: NodeId, key: &ConfigValue, child: NodeId) -> Result<()> {
+        let name = key.to_string();
+        let previous = match &mut self.nodes[id.0].content {
+            Content::Dict(map) => map.insert(name, child),
+            Content::List(items) => match name.parse::<usize>() {
+                Ok(index) if index < items.len() => {
+                    Some(std::mem::replace(&mut items[index], child))
+                }
+                Ok(index) if index == items.len() => {
+                    items.push(child);
+                    None
+                }
+                _ => {
+                    return Err(err(
+                        ErrorKind::ConfigIndex,
+                        format!("ListConfig index out of range: {name}"),
+                    ))
+                }
+            },
+            _ => {
+                return Err(err(
+                    ErrorKind::ConfigType,
+                    format!(
+                        "Cannot put an item in {}: it has no items",
+                        self.full_key(id)
+                    ),
+                ))
+            }
+        };
+        if let Some(previous) = previous.filter(|previous| *previous != child) {
+            self.nodes[previous.0].detached_key = Some(key.clone());
+        }
+        let is_dict = matches!(self.nodes[id.0].content, Content::Dict(_));
+        let node = &mut self.nodes[child.0];
+        node.parent = Some(id);
+        node.detached_key = None;
+        node.typed_key = match key {
+            ConfigValue::String(_) => None,
+            typed => is_dict.then(|| typed.clone()),
+        };
+        Ok(())
+    }
+
+    /// Replace the items of list `id` with the given nodes, as they are.
+    pub fn put_nodes(&mut self, id: NodeId, children: &[NodeId]) -> Result<()> {
+        if !self.is_list(id) {
+            return Err(err(
+                ErrorKind::ConfigType,
+                format!("{} is not a list", self.full_key(id)),
+            ));
+        }
+        self.nodes[id.0].content = Content::List(children.to_vec());
+        for child in children {
+            let node = &mut self.nodes[child.0];
+            node.parent = Some(id);
+            node.detached_key = None;
+            node.typed_key = None;
+        }
+        Ok(())
     }
 
     /// A new node holding `value`, with the parent and the key of node `like`. The
@@ -244,6 +308,48 @@ mod tests {
         assert_eq!(cfg.missing_keys(cfg.root()), ["m.x", "m.y[1]"]);
         cfg.set_flag(l, "readonly", Some(true));
         assert!(cfg.reorder(l, &[0, 1, 2]).is_err());
+    }
+
+    #[test]
+    fn test_put_node() {
+        let mut cfg = Config::from_yaml("a: {b: 1}\nitems: [1, 2]\nint: 3").unwrap();
+        let root = cfg.root();
+        let a = cfg.child(root, "a").unwrap();
+        let b = cfg.child(a, "b").unwrap();
+        let items = cfg.child(root, "items").unwrap();
+        let int = cfg.child(root, "int").unwrap();
+
+        cfg.put_node(a, &ConfigValue::String("c".into()), int)
+            .unwrap();
+        assert_eq!(cfg.full_key(int), "a.c");
+        cfg.put_node(a, &ConfigValue::String("b".into()), items)
+            .unwrap();
+        assert_eq!(cfg.child(a, "b"), Some(items));
+        assert_eq!(cfg.full_key(b), "a.b");
+        cfg.put_node(items, &ConfigValue::Int(2), b).unwrap();
+        assert_eq!(cfg.full_key(b), "a.b[2]");
+        assert!(cfg.put_node(items, &ConfigValue::Int(9), b).is_err());
+        assert!(cfg.put_node(b, &ConfigValue::Int(0), int).is_err());
+
+        cfg.put_nodes(items, &[int, b]).unwrap();
+        assert_eq!(cfg.len(items), 2);
+        assert_eq!(cfg.full_key(int), "a.b[0]");
+        assert!(cfg.put_nodes(a, &[int]).is_err());
+    }
+
+    #[test]
+    fn test_flags_root() {
+        let mut cfg = Config::from_yaml("a: {b: 1}").unwrap();
+        let root = cfg.root();
+        let a = cfg.child(root, "a").unwrap();
+        let b = cfg.child(a, "b").unwrap();
+        cfg.set_flag(root, "readonly", Some(true));
+        assert_eq!(cfg.get_flag(b, "readonly"), Some(true));
+        cfg.set_flags_root(a, true);
+        assert!(cfg.is_flags_root(a));
+        assert_eq!(cfg.get_flag(b, "readonly"), None);
+        cfg.set_flag(a, "readonly", Some(false));
+        assert_eq!(cfg.get_flag(b, "readonly"), Some(false));
     }
 
     #[test]

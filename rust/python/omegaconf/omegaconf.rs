@@ -15,10 +15,10 @@ use lerna::omegaconf::{
 };
 
 use super::node::any_view;
-use super::schema::{self, to_input};
+use super::schema::{self, to_input, to_input_with};
 use super::{
-    active_tree, key_of, leaf_to_py, new_config, node_view, read, resolved_to_py, to_py_err,
-    to_value, view_of,
+    active_tree, key_of, leaf_to_py, new_config, node_view, opaque, read, resolved_to_py,
+    to_py_err, to_value, to_value_with, view_of,
     write, MissingMandatoryValue, PyDictConfig, PyListConfig, PyTree,
 };
 use crate::config::config_value_to_py;
@@ -224,7 +224,12 @@ impl PyOmegaConf {
             None => Config::new(ConfigValue::Dict(ConfigDict::new())),
             Some(obj) => match obj.cast::<PyString>() {
                 Ok(yaml) => Config::from_yaml(&yaml.to_string()),
-                Err(_) => Config::from_input(&TypeSpec::any(), &to_input(obj)?),
+                Err(_) => {
+                    let objects = flags
+                        .as_ref()
+                        .is_some_and(|flags| flags.get("allow_objects") == Some(&true));
+                    Config::from_input(&TypeSpec::any(), &to_input_with(obj, objects)?)
+                }
             },
         };
         let mut cfg = cfg.map_err(to_py_err)?;
@@ -649,6 +654,39 @@ impl PyOmegaConf {
         })
     }
 
+    /// A node that holds one value and has no parent. With the `allow_objects`
+    /// flag, a value that is not a boolean, a number or a string is kept as it is.
+    #[staticmethod]
+    #[pyo3(signature = (value=None, flags=None))]
+    fn _any_node(
+        py: Python<'_>,
+        value: Option<&Bound<'_, PyAny>>,
+        flags: Option<HashMap<String, bool>>,
+    ) -> PyResult<Py<PyAny>> {
+        let flags = flags.unwrap_or_default();
+        let objects = flags.get("allow_objects") == Some(&true);
+        let content = match value {
+            None => ConfigValue::Null,
+            Some(value) => match to_value(value) {
+                Ok(ConfigValue::Dict(_) | ConfigValue::List(_)) | Err(_) if objects => {
+                    ConfigValue::Object(opaque(value)?)
+                }
+                other => other?,
+            },
+        };
+        let mut items = ConfigDict::new();
+        items.insert("value".to_string(), content);
+        let mut cfg = Config::new(ConfigValue::Dict(items)).map_err(to_py_err)?;
+        let node = cfg.child(cfg.root(), "value").expect("the item was just added");
+        cfg.set_parent(node, None);
+        cfg.set_key(node, None);
+        for (name, value) in flags {
+            cfg.set_flag(node, &name, Some(value));
+        }
+        let tree = Py::new(py, PyTree::new(cfg))?;
+        read(py, &tree, |cfg| any_view(py, tree.clone_ref(py), cfg, node))
+    }
+
     /// Replace the interpolations of a config with their values.
     #[staticmethod]
     fn resolve(py: Python<'_>, cfg: &Bound<'_, PyAny>) -> PyResult<()> {
@@ -722,7 +760,8 @@ impl PyOmegaConf {
                     }
                 }
                 let out = resolver.call(py, PyTuple::new(py, args)?, Some(&nodes))?;
-                to_value(out.bind(py))
+                // A resolver can return a value of any type.
+                to_value_with(out.bind(py), true)
             })
         };
         register_resolver(

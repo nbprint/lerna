@@ -14,7 +14,8 @@ use super::copy::{deep_copy, reduce};
 use super::node::raw_item;
 use super::omegaconf::to_config;
 use super::{
-    equals, key_of, locate, read, resolved_to_py, schema::to_input, to_py_err, write,
+    allows_objects, equals, key_of, locate, read, resolved_to_py,
+    schema::{to_input, to_input_with}, to_py_err, write,
     MissingMandatoryValue, PyContainer, PyTree,
 };
 
@@ -46,7 +47,7 @@ impl PyDictConfig {
         value: &Bound<'_, PyAny>,
     ) -> PyResult<()> {
         let (tree, id) = self.at(py)?;
-        let value = to_input(value)?;
+        let value = to_input_with(value, allows_objects(py, &tree, id)?)?;
         let (name, typed) = key_of(key)?;
         write(py, &tree, |cfg| match typed {
             Some(typed) => cfg.set_typed_key_input(id, typed, &value),
@@ -362,6 +363,12 @@ impl PyDictConfig {
             })?;
         }
         Ok(())
+    }
+
+    /// `merge_with` under the name OmegaConf uses internally.
+    #[pyo3(signature = (*others))]
+    fn _merge_with(&self, py: Python<'_>, others: &Bound<'_, PyTuple>) -> PyResult<()> {
+        self.merge_with(py, others)
     }
 
     /// The items, of all keys or of `keys`. Without `resolve` a value is given as it

@@ -12,7 +12,7 @@ use lerna::config::ConfigValue;
 use lerna::omegaconf::{Config, NodeId, ObjectType, Resolved, Type, TypeSpec};
 
 use super::{
-    key_of, leaf_to_py, locate, node_view, read, schema, view_of, write,
+    adopt, key_of, leaf_to_py, locate, node_of, node_view, read, schema, view_of, write,
     MissingMandatoryValue, PyTree,
 };
 use crate::config::config_value_to_py;
@@ -211,13 +211,51 @@ pub(crate) fn set_parent(
             Ok(())
         });
     }
-    let mut target = parent_tree.bind(py).try_borrow_mut()?;
-    let mut source = tree.bind(py).try_borrow_mut()?;
-    let empty = Config::new(ConfigValue::Dict(Default::default())).map_err(super::to_py_err)?;
-    let offset = target.cfg.absorb(std::mem::replace(&mut source.cfg, empty));
-    target.cfg.set_parent(id.offset(offset), Some(parent_id));
-    source.moved = Some((parent_tree.clone_ref(py), offset));
-    Ok(())
+    let offset = adopt(py, &parent_tree, tree)?;
+    write(py, &parent_tree, |cfg| {
+        cfg.set_parent(id.offset(offset), Some(parent_id));
+        Ok(())
+    })
+}
+
+/// The id that a node has in `tree`, after moving the nodes of its own tree there
+/// when it is in another one.
+fn node_in(py: Python<'_>, tree: &Py<PyTree>, node: &Bound<'_, PyAny>) -> PyResult<NodeId> {
+    let (node_tree, id) = node_of(node)?;
+    if node_tree.is(tree) {
+        return Ok(id);
+    }
+    Ok(id.offset(adopt(py, tree, &node_tree)?))
+}
+
+/// Make a node the item of a container under a key, as it is.
+pub(crate) fn put_node(
+    py: Python<'_>,
+    tree: &Py<PyTree>,
+    id: NodeId,
+    key: &Bound<'_, PyAny>,
+    node: &Bound<'_, PyAny>,
+) -> PyResult<()> {
+    let key = match key_of(key)? {
+        (name, None) => ConfigValue::String(name),
+        (_, Some(typed)) => typed,
+    };
+    let child = node_in(py, tree, node)?;
+    write(py, tree, |cfg| cfg.put_node(id, &key, child))
+}
+
+/// Replace the items of a list with the given nodes, as they are.
+pub(crate) fn put_nodes(
+    py: Python<'_>,
+    tree: &Py<PyTree>,
+    id: NodeId,
+    nodes: &Bound<'_, PyAny>,
+) -> PyResult<()> {
+    let mut children = Vec::new();
+    for node in nodes.try_iter()? {
+        children.push(node_in(py, tree, &node?)?);
+    }
+    write(py, tree, |cfg| cfg.put_nodes(id, &children))
 }
 
 pub(crate) fn set_key(
@@ -489,6 +527,20 @@ macro_rules! node_methods {
                 $crate::omegaconf::read(py, &tree, |cfg| Ok(cfg.get_flag(id, flag)))
             }
 
+            /// Whether the node ignores the flags of its ancestors.
+            fn _is_flags_root(&self, py: Python<'_>) -> PyResult<bool> {
+                let (tree, id) = self.at(py)?;
+                $crate::omegaconf::read(py, &tree, |cfg| Ok(cfg.is_flags_root(id)))
+            }
+
+            fn _set_flags_root(&self, py: Python<'_>, flags_root: bool) -> PyResult<()> {
+                let (tree, id) = self.at(py)?;
+                $crate::omegaconf::write(py, &tree, |cfg| {
+                    cfg.set_flags_root(id, flags_root);
+                    Ok(())
+                })
+            }
+
             /// The value of a flag set on this node itself.
             fn _get_node_flag(&self, py: Python<'_>, flag: &str) -> PyResult<Option<bool>> {
                 let (tree, id) = self.at(py)?;
@@ -670,6 +722,31 @@ macro_rules! container_methods {
                     throw_on_missing_value,
                     throw_on_missing_key,
                 )
+            }
+
+            /// Make a node the item under `key`, as it is: the node is not copied and
+            /// not checked against the type of this container.
+            fn _put_node(
+                &self,
+                py: Python<'_>,
+                key: &Bound<'_, PyAny>,
+                node: &Bound<'_, PyAny>,
+            ) -> PyResult<()> {
+                let (tree, id) = self.at(py)?;
+                $crate::omegaconf::node::put_node(py, &tree, id, key, node)
+            }
+
+            /// Replace the items of a list with the given nodes, as they are.
+            fn _put_nodes(&self, py: Python<'_>, nodes: &Bound<'_, PyAny>) -> PyResult<()> {
+                let (tree, id) = self.at(py)?;
+                $crate::omegaconf::node::put_nodes(py, &tree, id, nodes)
+            }
+
+            /// A dict of Python values kept with the config that this container is
+            /// in. A copy of the config does not have them.
+            fn _attributes(&self, py: Python<'_>) -> PyResult<Py<PyDict>> {
+                let (tree, _) = self.at(py)?;
+                $crate::omegaconf::attributes(py, &tree)
             }
 
             #[pyo3(signature = (key, throw_on_missing, throw_on_resolution_failure, memo=None))]

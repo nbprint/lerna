@@ -25,6 +25,7 @@ pub(crate) fn py_repr(value: &ConfigValue) -> String {
         ConfigValue::Float(f) => float_repr(*f),
         ConfigValue::String(text) | ConfigValue::Interpolation(text) => str_repr(text),
         ConfigValue::Missing => "'???'".to_string(),
+        ConfigValue::Object(object) => format!("{object:?}"),
         ConfigValue::List(items) => {
             let items: Vec<String> = items.iter().map(py_repr).collect();
             format!("[{}]", items.join(", "))

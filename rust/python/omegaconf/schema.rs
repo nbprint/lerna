@@ -18,7 +18,7 @@ use lerna::omegaconf::{
     Type, TypeSpec,
 };
 
-use super::{is_vanilla_container, key_of, read, to_value, view_of, ValidationError};
+use super::{is_vanilla_container, key_of, read, to_value, to_value_with, view_of, ValidationError};
 
 #[derive(Default)]
 struct Registry {
@@ -185,6 +185,11 @@ fn field_values(obj: &Bound<'_, PyAny>) -> PyResult<Vec<(String, Input)>> {
 /// Convert a Python object to a value for a config, keeping dataclasses, attrs classes
 /// and enum members as what they are.
 pub(crate) fn to_input(obj: &Bound<'_, PyAny>) -> PyResult<Input> {
+    to_input_with(obj, false)
+}
+
+/// [`to_input`] that, with `objects`, keeps a value of an unsupported type as it is.
+pub(crate) fn to_input_with(obj: &Bound<'_, PyAny>, objects: bool) -> PyResult<Input> {
     let py = obj.py();
     if obj.is_none()
         || obj.is_exact_instance_of::<PyBool>()
@@ -201,14 +206,14 @@ pub(crate) fn to_input(obj: &Bound<'_, PyAny>) -> PyResult<Input> {
                 (name, None) => ConfigValue::String(name),
                 (_, Some(typed)) => typed,
             };
-            items.push((key, to_input(&value)?));
+            items.push((key, to_input_with(&value, objects)?));
         }
         return Ok(Input::Dict(items));
     }
     if obj.is_instance_of::<PyList>() || obj.is_instance_of::<PyTuple>() {
         let mut items = Vec::new();
         for item in obj.try_iter()? {
-            items.push(to_input(&item?)?);
+            items.push(to_input_with(&item?, objects)?);
         }
         return Ok(Input::List(items));
     }
@@ -221,7 +226,7 @@ pub(crate) fn to_input(obj: &Bound<'_, PyAny>) -> PyResult<Input> {
             .import("omegaconf")?
             .getattr("OmegaConf")?
             .call_method1("to_container", (obj,))?;
-        return to_input(&plain);
+        return to_input_with(&plain, objects);
     }
     if is_enum_member(obj)? {
         let name: String = obj.getattr("name")?.extract()?;
@@ -238,7 +243,7 @@ pub(crate) fn to_input(obj: &Bound<'_, PyAny>) -> PyResult<Input> {
     if let Ok(path) = obj.call_method0("__fspath__") {
         return Ok(Input::Value(to_value(&path)?));
     }
-    Ok(Input::Value(to_value(obj)?))
+    Ok(Input::Value(to_value_with(obj, objects)?))
 }
 
 /// The Python class a struct was described from.

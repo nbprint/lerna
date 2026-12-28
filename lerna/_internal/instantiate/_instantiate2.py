@@ -34,7 +34,7 @@ from lerna._internal.execution_policy import (
     _validated_execution_policy,
     _with_full_key,
 )
-from lerna._internal.omegaconf_compat import _is_missing_value
+from lerna._internal.omegaconf_compat import _config_attributes, _is_missing_value, _put_node, _put_nodes
 from lerna._internal.utils import _locate
 from lerna.errors import InstantiationException
 from lerna.omegaconf import (
@@ -99,7 +99,7 @@ def _register_override_resolver() -> None:
 
 
 def _resolve_instantiate_override(token: str, *, _root_: Any) -> Any:
-    source, key = _root_.__dict__[_INSTANTIATE_OVERRIDE_STORAGE][token]
+    source, key = _config_attributes(_root_)[_INSTANTIATE_OVERRIDE_STORAGE][token]
     # Older OmegaConf resolves containers returned by resolvers in place, even
     # when they belong to the caller's tree.
     if _ISOLATE_CONFIG_ARGUMENTS.get() and not hasattr(_impl, "_resolve_owned_container"):
@@ -594,23 +594,21 @@ def _restore_nested_structured_config_objects(node: Any, value: Any) -> Any:
     if is_structured_config(value):
         return AnyNode(value, flags={"allow_objects": True})
     if isinstance(value, dict) and isinstance(node, DictConfig):
-        content = node.__dict__["_content"]
         for key, item in value.items():
             child = node._get_node(key, validate_access=False)
             restored = _restore_nested_structured_config_objects(child, item)
             if restored is not child:
                 restored._set_parent(node)
                 restored._set_key(key)
-                content[key] = restored
+                _put_node(node, key, restored)
     elif isinstance(value, (list, tuple)) and _is_sequence_config(node):
-        content = node.__dict__["_content"]
         for index, item in enumerate(value):
             child = node._get_node(index)
             restored = _restore_nested_structured_config_objects(child, item)
             if restored is not child:
                 restored._set_parent(node)
                 restored._set_key(index)
-                content[index] = restored
+                _put_node(node, index, restored)
     return node
 
 
@@ -785,7 +783,7 @@ def _get_override_child(source: Any, key: Any) -> Any:
 def _replace_child(parent: Any, key: Any, child: Any) -> None:
     child._set_parent(parent)
     child._set_key(key)
-    parent.__dict__["_content"][key] = child
+    _put_node(parent, key, child)
 
 
 def _override_mapping(value: Any) -> ConfigOverlay | None:
@@ -833,7 +831,7 @@ def _create_override_node(
             child._set_parent(result)
             child._set_key(index)
             content.append(child)
-        result.__dict__["_content"] = content
+        _put_nodes(result, content)
         return result
 
     name = re.sub(r"[^A-Za-z0-9_]+", "_", ".".join(map(str, path))).strip("_")
@@ -975,8 +973,8 @@ def _copy_config_with_override_interpolations(config: DictConfig, overrides: Con
         else:
             _replace_child(parent, key, copied_config)
 
-    storage: dict[str, tuple[Any, Any]] = dict(current.__dict__.get(_INSTANTIATE_OVERRIDE_STORAGE, {}))
-    copied_root.__dict__[_INSTANTIATE_OVERRIDE_STORAGE] = storage
+    storage: dict[str, tuple[Any, Any]] = dict(_config_attributes(current).get(_INSTANTIATE_OVERRIDE_STORAGE, {}))
+    _config_attributes(copied_root)[_INSTANTIATE_OVERRIDE_STORAGE] = storage
     _apply_override_interpolations(
         copied_config,
         overrides,

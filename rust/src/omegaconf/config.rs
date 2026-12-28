@@ -109,6 +109,8 @@ pub(crate) struct Node {
     pub(crate) detached_key: Option<ConfigValue>,
     pub(crate) spec: TypeSpec,
     pub(crate) flags: Flags,
+    /// Set when the node does not inherit the flags of its parent.
+    pub(crate) flags_root: bool,
     pub(crate) content: Content,
     /// Set when the content is a struct instance or an enum member.
     pub(crate) object: Option<ObjectType>,
@@ -285,6 +287,7 @@ impl Config {
             detached_key: None,
             spec,
             flags: Flags::new(),
+            flags_root: false,
             content: Content::None,
             object: None,
         });
@@ -709,16 +712,29 @@ impl Config {
         out
     }
 
-    /// The value of a flag on this node or, when unset, on its closest ancestor.
+    /// The value of a flag on this node or, when unset, on its closest ancestor. The
+    /// search stops at a flags root.
     pub fn get_flag(&self, id: NodeId, name: &str) -> Option<bool> {
         let mut current = Some(id);
         while let Some(node) = current {
             if let Some(value) = self.node(node).flags.get(name) {
                 return Some(value);
             }
+            if self.node(node).flags_root {
+                return None;
+            }
             current = self.node(node).parent;
         }
         None
+    }
+
+    /// Whether the node ignores the flags of its ancestors.
+    pub fn is_flags_root(&self, id: NodeId) -> bool {
+        self.node(id).flags_root
+    }
+
+    pub fn set_flags_root(&mut self, id: NodeId, flags_root: bool) {
+        self.nodes[id.0].flags_root = flags_root;
     }
 
     /// The value of a flag set on this node itself.

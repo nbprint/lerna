@@ -15,4 +15,4 @@ pub use repository::{
     get_scheme as get_path_scheme, CachingConfigRepository, ConfigRepository, SearchPathElement,
 };
 pub use source::{ConfigResult, ConfigSource, FileConfigSource};
-pub use value::{ConfigDict, ConfigValue};
+pub use value::{ConfigDict, ConfigValue, Opaque};

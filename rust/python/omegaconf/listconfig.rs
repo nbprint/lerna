@@ -12,7 +12,8 @@ use super::copy::{deep_copy, reduce};
 use super::node::raw_item;
 use super::omegaconf::{to_config, PyOmegaConf};
 use super::{
-    equals, locate, read, resolved_to_py, schema::to_input, to_py_err, write,
+    allows_objects, equals, locate, read, resolved_to_py,
+    schema::{to_input, to_input_with}, to_py_err, write,
     MissingMandatoryValue, PyContainer, PyTree,
 };
 
@@ -90,7 +91,7 @@ impl PyListConfig {
     fn __setitem__(&self, py: Python<'_>, index: isize, value: &Bound<'_, PyAny>) -> PyResult<()> {
         let (tree, id) = self.at(py)?;
         let position = self.position(py, index)?;
-        let value = to_input(value)?;
+        let value = to_input_with(value, allows_objects(py, &tree, id)?)?;
         write(py, &tree, |cfg| {
             cfg.set_input(id, &position, &value)
         })
@@ -114,7 +115,7 @@ impl PyListConfig {
 
     fn append(&self, py: Python<'_>, value: &Bound<'_, PyAny>) -> PyResult<()> {
         let (tree, id) = self.at(py)?;
-        let value = to_input(value)?;
+        let value = to_input_with(value, allows_objects(py, &tree, id)?)?;
         write(py, &tree, |cfg| {
             cfg.insert_input(id, cfg.len(id), &value)
         })
@@ -123,7 +124,7 @@ impl PyListConfig {
     /// Insert before `index`, as `list.insert` does.
     fn insert(&self, py: Python<'_>, index: isize, value: &Bound<'_, PyAny>) -> PyResult<()> {
         let (tree, id) = self.at(py)?;
-        let value = to_input(value)?;
+        let value = to_input_with(value, allows_objects(py, &tree, id)?)?;
         write(py, &tree, |cfg| {
             let len = cfg.len(id) as isize;
             let position = if index < 0 {
@@ -290,6 +291,12 @@ impl PyListConfig {
             })?;
         }
         Ok(())
+    }
+
+    /// `merge_with` under the name OmegaConf uses internally.
+    #[pyo3(signature = (*others))]
+    fn _merge_with(&self, py: Python<'_>, others: &Bound<'_, PyTuple>) -> PyResult<()> {
+        self.merge_with(py, others)
     }
 
     /// A new list config with the items of this one followed by those of `other`.

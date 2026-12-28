@@ -166,6 +166,7 @@ fn scalar(value: &ConfigValue) -> Option<Scalar> {
             return Some(string_scalar(text))
         }
         ConfigValue::Missing => return Some(string_scalar("???")),
+        ConfigValue::Object(object) => return Some(string_scalar(&format!("{object:?}"))),
         ConfigValue::List(_) | ConfigValue::Dict(_) => return None,
     };
     Some(Scalar {
