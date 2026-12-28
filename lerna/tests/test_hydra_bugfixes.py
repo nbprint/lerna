@@ -268,8 +268,7 @@ name: alpha
         in a subfolder, the appended config should be looked up from root (db/)
         not from the config's directory (server/db/).
 
-        Note: The config ends up under the server package because of how
-        package inheritance works with configs in subfolders.
+        The package of the appended config is also relative to the root.
         """
         from lerna import compose, initialize_config_dir
         from lerna.core.global_hydra import GlobalHydra
@@ -285,7 +284,7 @@ name: alpha
                 # Config is structured under server package
                 assert cfg.server.db.driver == "mysql"
                 # Appended db_2 should be postgresql (this is the fix verification)
-                assert cfg.server.db_2.driver == "postgresql"
+                assert cfg.db_2.driver == "postgresql"
                 assert cfg.server.name == "alpha"
         finally:
             GlobalHydra.instance().clear()

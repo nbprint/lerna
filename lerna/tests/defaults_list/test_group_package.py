@@ -176,12 +176,6 @@ def test_group_package_parent_resolution_is_idempotent(default: InputDefault) ->
     assert default.get_final_package() == "user_group_settings"
 
 
-slash_in_choice = mark.xfail(
-    strict=True,
-    reason="Lerna keeps a slash in a group choice as part of the choice, so the config stays in the package of the parent group",
-)
-
-
 @mark.parametrize(
     "entry,overrides,expected_group",
     [
@@ -190,21 +184,18 @@ slash_in_choice = mark.xfail(
             [],
             {"sub_group": {"x": 42}},
             id="group",
-            marks=slash_in_choice,
         ),
         param(
             "/group_a@_group_: ${prefix_group}/item",
             ["prefix_group=sub_other"],
             {"sub_other": {"x": 43}},
             id="cli_prefix_selection",
-            marks=slash_in_choice,
         ),
         param(
             "/group_a@_group_.suffix: ${prefix_group}/item",
             [],
             {"sub_group": {"suffix": {"x": 42}}},
             id="group_suffix",
-            marks=slash_in_choice,
         ),
         param(
             "/group_a/${prefix_group}/item@_group_",

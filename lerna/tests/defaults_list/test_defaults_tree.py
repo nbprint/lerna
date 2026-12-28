@@ -209,6 +209,89 @@ def test_simple_defaults_tree_cases(
             ),
             id="include_nested_group:append",
         ),
+        param(
+            "group_override_only",
+            ["+group1=file1"],
+            raises(
+                ConfigCompositionException,
+                match=re.escape(
+                    "In 'group_override_only': Invalid Defaults List override 'group1: file2'."
+                    "\nNo earlier Group Default for 'group1' exists to override."
+                ),
+            ),
+            id="group_override_only:append_does_not_rescue_dangling_override",
+        ),
+        param(
+            "dangling_nested_override",
+            ["group1=group_item1"],
+            DefaultsTreeNode(
+                node=ConfigDefault(path="dangling_nested_override"),
+                children=[
+                    DefaultsTreeNode(
+                        node=GroupDefault(group="group1", value="group_item1"),
+                        children=[
+                            GroupDefault(group="group2", value="file2"),
+                            ConfigDefault(path="_self_"),
+                        ],
+                    ),
+                    ConfigDefault(path="_self_"),
+                ],
+            ),
+            id="dangling_nested_override:selection_introduces_target",
+        ),
+        param(
+            "dangling_nested_override",
+            [],
+            raises(
+                ConfigCompositionException,
+                match=re.escape(
+                    "In 'dangling_nested_override': "
+                    "Invalid Defaults List override 'group1/group2: file2'."
+                    "\nNo earlier Group Default for 'group1/group2' exists to override."
+                ),
+            ),
+            id="dangling_nested_override:selection_does_not_introduce_target",
+        ),
+        param(
+            "dangling_nested_override",
+            ["group1/group2=file3"],
+            raises(
+                ConfigCompositionException,
+                match=re.escape("Could not override 'group1/group2'. No match in the defaults list."),
+            ),
+            id="dangling_nested_override:cli_override_does_not_recover",
+        ),
+        param(
+            "dangling_nested_override",
+            ["+group1/group2=file3"],
+            raises(
+                ConfigCompositionException,
+                match=re.escape(
+                    "In 'dangling_nested_override': "
+                    "Invalid Defaults List override 'group1/group2: file2'."
+                    "\nNo earlier Group Default for 'group1/group2' exists to override."
+                ),
+            ),
+            id="dangling_nested_override:cli_append_does_not_recover",
+        ),
+        param(
+            "dangling_nested_override",
+            ["group1=group_item1", "group1/group2=file3"],
+            DefaultsTreeNode(
+                node=ConfigDefault(path="dangling_nested_override"),
+                children=[
+                    DefaultsTreeNode(
+                        node=GroupDefault(group="group1", value="group_item1"),
+                        children=[
+                            GroupDefault(group="group2", value="file3"),
+                            ConfigDefault(path="_self_"),
+                        ],
+                    ),
+                    ConfigDefault(path="_self_"),
+                ],
+            ),
+            id="dangling_nested_override:cli_override_wins_when_target_introduced",
+        ),
     ],
 )
 def test_tree_with_append_override(
@@ -324,7 +407,11 @@ def test_simple_group_override(
             [],
             raises(
                 ConfigCompositionException,
-                match=re.escape("In 'invalid_override_in_defaults': Could not override 'foo'. No match in the defaults list.") + "$",
+                match=re.escape(
+                    "In 'invalid_override_in_defaults': Invalid Defaults List override 'foo: bar'."
+                    "\nNo earlier Group Default for 'foo' exists to override."
+                )
+                + "$",
             ),
             id="invalid_override_in_defaults",
         ),
@@ -904,6 +991,45 @@ def test_legacy_hydra_overrides_from_primary_config_are_rejected(config_name: st
             ),
             id="group_default_with_explicit_experiment:with_external_override",
         ),
+        param(
+            "group_default_after_explicit_experiment",
+            [],
+            DefaultsTreeNode(
+                node=ConfigDefault(path="group_default_after_explicit_experiment"),
+                children=[
+                    GroupDefault(group="experiment", value="override_config_group"),
+                    GroupDefault(group="group1", value="file3"),
+                    ConfigDefault(path="_self_"),
+                ],
+            ),
+            id="group_default_after_explicit_experiment",
+        ),
+        param(
+            "group_default_with_explicit_experiment_and_override",
+            [],
+            DefaultsTreeNode(
+                node=ConfigDefault(path="group_default_with_explicit_experiment_and_override"),
+                children=[
+                    GroupDefault(group="group1", value="file3"),
+                    GroupDefault(group="experiment", value="override_config_group"),
+                    ConfigDefault(path="_self_"),
+                ],
+            ),
+            id="group_default_with_explicit_experiment_and_override",
+        ),
+        param(
+            "group_default_with_explicit_experiment_and_override",
+            ["group1=file1"],
+            DefaultsTreeNode(
+                node=ConfigDefault(path="group_default_with_explicit_experiment_and_override"),
+                children=[
+                    GroupDefault(group="group1", value="file1"),
+                    GroupDefault(group="experiment", value="override_config_group"),
+                    ConfigDefault(path="_self_"),
+                ],
+            ),
+            id="group_default_with_explicit_experiment_and_override:with_external_override",
+        ),
     ],
 )
 def test_group_default_with_explicit_experiment(
@@ -946,6 +1072,32 @@ def test_group_default_with_explicit_experiment(
                 ],
             ),
             id="group_default_with_appended_experiment:with_external_override",
+        ),
+        param(
+            "group_default_with_override",
+            ["+experiment=override_config_group"],
+            DefaultsTreeNode(
+                node=ConfigDefault(path="group_default_with_override"),
+                children=[
+                    GroupDefault(group="group1", value="file2"),
+                    ConfigDefault(path="_self_"),
+                    GroupDefault(group="experiment", value="override_config_group"),
+                ],
+            ),
+            id="group_default_with_override_with_appended_experiment",
+        ),
+        param(
+            "group_default_with_override",
+            ["group1=file1", "+experiment=override_config_group"],
+            DefaultsTreeNode(
+                node=ConfigDefault(path="group_default_with_override"),
+                children=[
+                    GroupDefault(group="group1", value="file1"),
+                    ConfigDefault(path="_self_"),
+                    GroupDefault(group="experiment", value="override_config_group"),
+                ],
+            ),
+            id="group_default_with_override_with_appended_experiment:with_external_override",
         ),
     ],
 )
@@ -1930,6 +2082,47 @@ def test_placeholder(
             id="interpolation_config_default",
         ),
         param(
+            "interpolation_config_default_in_nested",
+            [],
+            DefaultsTreeNode(
+                node=ConfigDefault(path="interpolation_config_default_in_nested"),
+                children=[
+                    DefaultsTreeNode(
+                        node=GroupDefault(group="group1", value="config_default_interpolation"),
+                        children=[
+                            ConfigDefault(path="file1"),
+                            ConfigDefault(path="_self_"),
+                        ],
+                    ),
+                    GroupDefault(group="group2", value="file1"),
+                    ConfigDefault(path="_self_"),
+                ],
+            ),
+            id="interpolation_config_default_in_nested",
+        ),
+        param(
+            "interpolation_config_default_absolute_in_nested",
+            [],
+            DefaultsTreeNode(
+                node=ConfigDefault(path="interpolation_config_default_absolute_in_nested"),
+                children=[
+                    DefaultsTreeNode(
+                        node=GroupDefault(
+                            group="group1",
+                            value="config_default_absolute_interpolation",
+                        ),
+                        children=[
+                            ConfigDefault(path="/file1"),
+                            ConfigDefault(path="_self_"),
+                        ],
+                    ),
+                    GroupDefault(group="group2", value="file1"),
+                    ConfigDefault(path="_self_"),
+                ],
+            ),
+            id="interpolation_config_default_absolute_in_nested",
+        ),
+        param(
             "interpolation_bad_key",
             [],
             raises(
@@ -2072,7 +2265,11 @@ def test_deferred_interpolation_preserves_override_order() -> None:
         input_overrides=[],
         expected=raises(
             ConfigCompositionException,
-            match=re.escape("In 'override_group2_global': Could not override 'group2@_global_'."),
+            match=re.escape(
+                "In 'override_group2_global': "
+                "Invalid Defaults List override '/group2@_global_: file2'."
+                "\nNo earlier Group Default for 'group2@_global_' exists to override."
+            ),
         ),
     )
 
@@ -2309,6 +2506,19 @@ def test_override_nested_to_null(
             id="delete:include_nested_group:group1=wrong",
         ),
         param(
+            "two_config_items",
+            ["~group1/file1"],
+            DefaultsTreeNode(
+                node=ConfigDefault(path="two_config_items"),
+                children=[
+                    ConfigDefault(path="group1/file1", deleted=True),
+                    ConfigDefault(path="group1/file2"),
+                    ConfigDefault(path="_self_"),
+                ],
+            ),
+            id="delete:two_config_items:group1/file1",
+        ),
+        param(
             "two_group_defaults_different_pkgs",
             [],
             DefaultsTreeNode(
@@ -2475,9 +2685,24 @@ def test_missing_config_errors(
             [],
             raises(
                 ConfigCompositionException,
-                match="Could not override 'group1'. No match in the defaults list.",
+                match=re.escape(
+                    "In 'error_invalid_override': Invalid Defaults List override 'group1: file'."
+                    "\nNo earlier Group Default for 'group1' exists to override."
+                ),
             ),
             id="error_invalid_override",
+        ),
+        param(
+            "group_override_only",
+            [],
+            raises(
+                ConfigCompositionException,
+                match=re.escape(
+                    "In 'group_override_only': Invalid Defaults List override 'group1: file2'."
+                    "\nNo earlier Group Default for 'group1' exists to override."
+                ),
+            ),
+            id="dangling_override_without_append",
         ),
         param(
             "group_default",
@@ -2517,7 +2742,8 @@ def test_missing_config_errors(
             raises(
                 ConfigCompositionException,
                 match=re.escape(
-                    "In 'group1/override_invalid': Could not override 'group1/group2@group1.foo'.\nDid you mean to override group1/group2?"
+                    "In 'group1/override_invalid': Invalid Defaults List override 'group2@foo: file1'."
+                    "\nNo earlier Group Default for 'group1/group2@group1.foo' exists to override."
                 ),
             ),
             id="nested_override_invalid_group",
@@ -2528,7 +2754,8 @@ def test_missing_config_errors(
             raises(
                 ConfigCompositionException,
                 match=re.escape(
-                    "In 'group1/override_invalid2': Could not override 'group1/group2'.\nDid you mean to override group1/group2@group1.foo?"
+                    "In 'group1/override_invalid2': Invalid Defaults List override 'group2: file1'."
+                    "\nNo earlier Group Default for 'group1/group2' exists to override."
                 ),
             ),
             id="nested_override_invalid_group",
@@ -2920,6 +3147,53 @@ def test_choices(
 
 
 @mark.parametrize(
+    ("config_name", "overrides", "package_header", "expected"),
+    [
+        param(
+            "deprecated_headers/group",
+            [],
+            "_group_",
+            DefaultsTreeNode(node=ConfigDefault(path="deprecated_headers/group")),
+            id="deprecated_headers/group",
+        ),
+        param(
+            "deprecated_headers/name",
+            [],
+            "_name_",
+            DefaultsTreeNode(node=ConfigDefault(path="deprecated_headers/name")),
+            id="deprecated_headers/name",
+        ),
+        param(
+            "deprecated_headers/group_name",
+            [],
+            "_group_._name_",
+            DefaultsTreeNode(node=ConfigDefault(path="deprecated_headers/group_name")),
+            id="deprecated_headers/group_name",
+        ),
+        param(
+            "deprecated_headers/group_foo",
+            [],
+            "_group_.foo",
+            DefaultsTreeNode(node=ConfigDefault(path="deprecated_headers/group_foo")),
+            id="deprecated_headers/group_foo",
+        ),
+    ],
+)
+def test_package_header_keywords_are_literal(
+    config_name: str | None,
+    overrides: list[str],
+    package_header: str,
+    expected: DefaultsTreeNode,
+    hydra_restore_singletons: Any,
+) -> None:
+    _test_defaults_tree_impl(
+        config_name=config_name,
+        input_overrides=overrides,
+        expected=expected,
+    )
+
+
+@mark.parametrize(
     ("config_name", "overrides", "with_hydra", "expected"),
     [
         param(
@@ -2959,6 +3233,20 @@ def test_choices(
                 children=[ConfigDefault(path="_self_")],
             ),
             id="select_multi:override_to_empty_list",
+        ),
+        param(
+            "select_multi",
+            ["~group1/file1"],
+            False,
+            DefaultsTreeNode(
+                node=ConfigDefault(path="select_multi"),
+                children=[
+                    ConfigDefault(path="group1/file1", deleted=True),
+                    ConfigDefault(path="group1/file2"),
+                    ConfigDefault(path="_self_"),
+                ],
+            ),
+            id="select_multi:delete_config_path",
         ),
         param(
             "select_multi",
@@ -3260,7 +3548,9 @@ def test_select_multi_pkg(
             raises(
                 ConfigCompositionException,
                 match=re.escape(
-                    "In 'experiment/error_override_without_abs_and_header': Could not override 'experiment/group1'. No match in the defaults list"
+                    "In 'experiment/error_override_without_abs_and_header': "
+                    "Invalid Defaults List override 'group1: file1'."
+                    "\nNo earlier Group Default for 'experiment/group1' exists to override."
                 ),
             ),
             id="experiment/error_override_without_abs_and_header",
@@ -3271,7 +3561,9 @@ def test_select_multi_pkg(
             raises(
                 ConfigCompositionException,
                 match=re.escape(
-                    "In 'experiment/error_override_without_global': Could not override 'group1@experiment.group1'. No match in the defaults list"
+                    "In 'experiment/error_override_without_global': "
+                    "Invalid Defaults List override '/group1: file1'."
+                    "\nNo earlier Group Default for 'group1@experiment.group1' exists to override."
                 ),
             ),
             id="experiment/error_override_without_global",

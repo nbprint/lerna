@@ -73,6 +73,14 @@ def test_delete_config_path_rejects_explicit_null() -> None:
             id="optional",
         ),
         param(
+            "keyword_whitespace",
+            [
+                GroupDefault(group="group1", value="file1", optional=True),
+                GroupDefault(group="group2", value="file2", override=True),
+            ],
+            id="keyword_whitespace",
+        ),
+        param(
             "config_default",
             [ConfigDefault(path="empty")],
             id="non_config_group_default",
@@ -1269,6 +1277,47 @@ def test_experiment_use_case(config_name: str, overrides: list[str], expected: l
     )
 
 
+@mark.parametrize("override", ["+nested/choice=two", "+nested/choice=[two]"])
+def test_external_append_is_rooted_at_search_path(override: str) -> None:
+    _test_defaults_list_impl(
+        config_name="nested/base",
+        overrides=[override],
+        expected=[
+            ResultDefault(
+                config_path="nested/base",
+                package="",
+                is_self=True,
+                primary=True,
+            ),
+            ResultDefault(
+                config_path="nested/choice/two",
+                package="",
+                parent="nested/base",
+            ),
+        ],
+    )
+
+
+def test_external_append_package_is_rooted_at_search_path() -> None:
+    _test_defaults_list_impl(
+        config_name="nested/base",
+        overrides=["+nested/choice=default_package"],
+        expected=[
+            ResultDefault(
+                config_path="nested/base",
+                package="",
+                is_self=True,
+                primary=True,
+            ),
+            ResultDefault(
+                config_path="nested/choice/default_package",
+                package="nested.choice",
+                parent="nested/base",
+            ),
+        ],
+    )
+
+
 @mark.parametrize(
     "config_name,overrides,expected",
     [
@@ -1942,4 +1991,115 @@ def test_select_multi_pkg(
         overrides=overrides,
         expected=expected,
         skip_missing=skip_missing,
+    )
+
+
+@mark.parametrize(
+    "config_name,overrides,error_path_type,error_path",
+    [
+        param(
+            "error_backslash_config",
+            [],
+            "config",
+            "group1\\file1",
+            id="config",
+        ),
+        param(
+            "error_backslash_group",
+            [],
+            "config group",
+            "group1\\group2",
+            id="config-group",
+        ),
+        param(
+            "error_backslash_config_traversal",
+            [],
+            "config",
+            "..\\secret",
+            id="config-traversal-bypass",
+        ),
+        param(
+            "error_backslash_option",
+            [],
+            "config option",
+            "..\\file1",
+            id="config-option-traversal-bypass",
+        ),
+        param(
+            "error_backslash_options",
+            [],
+            "config option",
+            "sub\\file1",
+            id="config-options-list",
+        ),
+        param(
+            "error_backslash_interpolation",
+            [],
+            "config option",
+            "${group1}\\extra",
+            id="config-option-interpolation",
+        ),
+        param(
+            "empty",
+            ["+group1=..\\file1"],
+            "config option",
+            "..\\file1",
+            id="cli-append-option",
+        ),
+        param(
+            "empty",
+            ["+group1=[file1,sub\\file1]"],
+            "config option",
+            "sub\\file1",
+            id="cli-append-options-list",
+        ),
+        param(
+            "group_default",
+            ["group1=sub\\file1"],
+            "config option",
+            "sub\\file1",
+            id="cli-override-option",
+        ),
+    ],
+)
+def test_backslash_error(
+    config_name: str,
+    overrides: list[str],
+    error_path_type: str,
+    error_path: str,
+) -> None:
+    expected = raises(
+        ConfigCompositionException,
+        match=re.escape(
+            "Backslash ('\\') in Defaults List "
+            f"{error_path_type} paths is not supported ('{error_path}').\n"
+            "Use '/' as the config group separator; it is the only "
+            "supported separator, regardless of the operating system.\n"
+            "See https://hydra.cc/docs/advanced/defaults_list/ for more "
+            "information."
+        ),
+    )
+    _test_defaults_list_impl(
+        config_name=config_name,
+        overrides=overrides,
+        expected=expected,
+    )
+
+
+def test_backslash_error_includes_location_prefix() -> None:
+    expected = raises(
+        ConfigCompositionException,
+        match=re.escape(
+            "In error_backslash_option: Backslash ('\\') in Defaults List "
+            "config option paths is not supported ('..\\file1').\n"
+            "Use '/' as the config group separator; it is the only "
+            "supported separator, regardless of the operating system.\n"
+            "See https://hydra.cc/docs/advanced/defaults_list/ for more "
+            "information."
+        ),
+    )
+    _test_defaults_list_impl(
+        config_name="error_backslash_option",
+        overrides=[],
+        expected=expected,
     )
