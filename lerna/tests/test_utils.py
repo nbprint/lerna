@@ -14,7 +14,6 @@ from types import TracebackType
 from typing import Any, NoReturn
 from unittest.mock import patch
 
-from omegaconf import DictConfig, OmegaConf
 from pytest import fixture, mark, param, raises, warns
 
 from lerna import utils
@@ -35,6 +34,7 @@ from lerna.errors import (
     HydraDeprecationError,
     InstantiationException,
 )
+from lerna.omegaconf import DictConfig, OmegaConf
 from lerna.test_utils.test_utils import (
     assert_multiline_regex_search,
     assert_regex_match,
@@ -196,7 +196,7 @@ class TestRunAndReport:
 
             def run_job() -> None:
                 def job_calling_omconf() -> None:
-                    from omegaconf import OmegaConf
+                    from lerna.omegaconf import OmegaConf
 
                     # The below causes an exception:
                     OmegaConf.resolve(123)  # type: ignore
@@ -208,7 +208,7 @@ class TestRunAndReport:
         @staticmethod
         def direct_omegaconf_job_wrapper() -> None:
             def run_job() -> None:
-                from omegaconf import OmegaConf
+                from lerna.omegaconf import OmegaConf
 
                 OmegaConf.resolve(123)  # type: ignore
 

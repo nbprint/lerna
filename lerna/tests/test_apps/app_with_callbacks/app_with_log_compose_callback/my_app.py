@@ -1,11 +1,10 @@
 # Copyright (c) Facebook, Inc. and its affiliates. All Rights Reserved
 from dataclasses import dataclass
 
-from omegaconf import MISSING
-
 import lerna
 from lerna.core.config_store import ConfigStore
 from lerna.core.hydra_config import HydraConfig
+from lerna.omegaconf import MISSING
 from lerna.utils import execution_whitelist
 
 

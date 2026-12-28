@@ -3,9 +3,8 @@
 import json
 import os
 
-from omegaconf import DictConfig, OmegaConf
-
 import lerna
+from lerna.omegaconf import DictConfig, OmegaConf
 
 
 @lerna.main(config_path=".", config_name="config")

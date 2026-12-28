@@ -3,9 +3,9 @@ from pathlib import Path
 from textwrap import dedent
 from typing import Any
 
-from omegaconf import OmegaConf
 from pytest import mark, param
 
+from lerna.omegaconf import OmegaConf
 from lerna.test_utils.test_utils import (
     TTaskRunner,
     assert_text_same,

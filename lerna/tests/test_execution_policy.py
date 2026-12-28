@@ -7,7 +7,6 @@ import warnings
 from pathlib import Path
 from typing import Any
 
-from omegaconf import OmegaConf
 from pytest import MonkeyPatch, mark, param, raises
 
 from lerna._internal import execution_policy, logging_config
@@ -15,6 +14,7 @@ from lerna._internal.execution_policy import _capture_execution_policy, _executi
 from lerna._internal.instantiate import _instantiate2
 from lerna._internal.instantiate._instantiate2 import _resolve_target
 from lerna.errors import InstantiationException
+from lerna.omegaconf import OmegaConf
 from lerna.utils import UNSAFE_DISABLE_EXECUTION_CHECKS, instantiate
 
 _DIGEST_CALL = re.compile(r"_validated_execution_policy\(\s*\"([0-9a-f]{64})\"", re.MULTILINE)

@@ -5,17 +5,19 @@ import pickle
 from dataclasses import dataclass, field
 from typing import Any
 
-from omegaconf import DictConfig, ListConfig, OmegaConf
-from omegaconf._utils import is_supported_union_annotation
-from omegaconf.errors import (
-    InterpolationResolutionError,
-    UnsupportedValueType,
-    ValidationError,
-)
 from pytest import mark, raises
 
 from lerna._internal.instantiate import _instantiate2 as instantiate_impl
 from lerna.errors import InstantiationException
+from lerna.omegaconf import (
+    DictConfig,
+    InterpolationResolutionError,
+    ListConfig,
+    OmegaConf,
+    UnsupportedValueType,
+    ValidationError,
+    is_supported_union_annotation,
+)
 from lerna.tests.instantiate import ArgsClass, TreeConf
 from lerna.utils import instantiate
 

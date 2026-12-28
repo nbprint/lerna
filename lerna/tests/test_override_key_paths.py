@@ -5,7 +5,6 @@ import re
 from pathlib import Path
 from typing import Any
 
-from omegaconf import DictConfig, OmegaConf
 from pytest import mark, param, raises
 
 from lerna import compose, initialize
@@ -16,6 +15,7 @@ from lerna._internal.utils import create_config_search_path
 from lerna.core.config_store import ConfigStore
 from lerna.core.override_parser.overrides_parser import OverridesParser
 from lerna.errors import ConfigCompositionException, OverrideParseException
+from lerna.omegaconf import DictConfig, OmegaConf
 from lerna.test_utils.test_utils import normalize_path_for_override, run_python_script
 from lerna.types import RunMode
 

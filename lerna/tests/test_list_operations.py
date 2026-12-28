@@ -7,13 +7,13 @@ These tests verify the fix for Hydra issues:
 """
 
 import pytest
-from omegaconf import OmegaConf
 
 from lerna import compose, initialize_config_dir
 from lerna.core.global_hydra import GlobalHydra
 from lerna.core.override_parser.overrides_parser import OverridesParser
 from lerna.core.override_parser.types import ListOperationType, OverrideType
 from lerna.errors import HydraException
+from lerna.omegaconf import OmegaConf
 
 
 class TestListOperationParsing:

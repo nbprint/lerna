@@ -10,13 +10,13 @@ These tests verify fixes for:
 from typing import Any
 
 import pytest
-from omegaconf import OmegaConf
 
 from lerna.core.default_element import (
     ConfigDefault,
     GroupDefault,
     _normalize_path,
 )
+from lerna.omegaconf import OmegaConf
 
 
 class TestNormalizePath:
@@ -351,8 +351,7 @@ class TestInstantiateErrorContext:
         """Verify interpolation errors during instantiate include full_key."""
         from dataclasses import dataclass
 
-        from omegaconf.errors import InterpolationKeyError
-
+        from lerna.omegaconf import InterpolationKeyError
         from lerna.utils import instantiate
 
         @dataclass
@@ -372,8 +371,7 @@ class TestInstantiateErrorContext:
         """Verify interpolation errors during instantiate include object_type."""
         from dataclasses import dataclass
 
-        from omegaconf.errors import InterpolationKeyError
-
+        from lerna.omegaconf import InterpolationKeyError
         from lerna.utils import instantiate
 
         @dataclass
@@ -393,8 +391,7 @@ class TestInstantiateErrorContext:
         """Verify the error message string includes full_key and object_type."""
         from dataclasses import dataclass
 
-        from omegaconf.errors import InterpolationKeyError
-
+        from lerna.omegaconf import InterpolationKeyError
         from lerna.utils import instantiate
 
         @dataclass

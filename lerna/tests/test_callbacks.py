@@ -9,7 +9,6 @@ from pathlib import Path
 from textwrap import dedent
 from typing import Any
 
-from omegaconf import OmegaConf, open_dict, read_write
 from pytest import mark, param, raises, warns
 
 from lerna._internal.callbacks import Callbacks
@@ -17,6 +16,7 @@ from lerna.core.utils import JobReturn, JobStatus
 from lerna.errors import Hydra15MigrationWarning
 from lerna.experimental.callback import Callback
 from lerna.experimental.callbacks import LogJobReturnCallback
+from lerna.omegaconf import OmegaConf, open_dict, read_write
 from lerna.test_utils.test_utils import (
     assert_regex_match,
     chdir_hydra_root,

@@ -4,7 +4,6 @@ from dataclasses import dataclass, field
 from textwrap import dedent
 from typing import Any
 
-from omegaconf import MISSING, OmegaConf, ValidationError, open_dict
 from pytest import mark, param, raises, warns
 
 from lerna._internal.config_loader_impl import ConfigLoaderImpl
@@ -17,6 +16,7 @@ from lerna.errors import (
     HydraException,
     MissingConfigException,
 )
+from lerna.omegaconf import MISSING, OmegaConf, ValidationError, open_dict
 from lerna.plugins.config_source import ConfigLoadError
 from lerna.test_utils.test_utils import chdir_hydra_root
 from lerna.tests.instantiate import UserGroup

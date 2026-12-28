@@ -4,12 +4,12 @@ import sys
 import warnings
 from typing import Any
 
-from omegaconf import OmegaConf
 from pytest import MonkeyPatch, mark, raises, warns
 
 from lerna.core.config_search_path import ConfigSearchPath
 from lerna.core.config_store import ConfigStore
 from lerna.core.plugins import Plugins
+from lerna.omegaconf import OmegaConf
 from lerna.plugins.launcher import Launcher
 from lerna.plugins.plugin import Plugin
 from lerna.plugins.search_path_plugin import SearchPathPlugin

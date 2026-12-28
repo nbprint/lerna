@@ -8,12 +8,12 @@ from functools import partial
 from pathlib import Path
 from typing import Any, cast
 
-from omegaconf import DictConfig, OmegaConf
 from pytest import MonkeyPatch, fixture, mark, raises
 
 from lerna._internal import execution_policy
 from lerna.core.utils import configure_log
 from lerna.errors import InstantiationException
+from lerna.omegaconf import DictConfig, OmegaConf
 from lerna.utils import execution_whitelist
 
 

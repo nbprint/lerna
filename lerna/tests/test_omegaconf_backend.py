@@ -92,6 +92,11 @@ def test_container_annotations(type_: Any) -> None:
     assert rust_omegaconf.is_list_annotation(type_) == omegaconf_utils.is_list_annotation(type_)
 
 
+@pytest.mark.parametrize("type_", [int, Optional[int], Union[int, str], int | None, dict[str, int], Any])  # noqa: UP045, UP007
+def test_supported_union_annotation(type_: Any) -> None:
+    assert rust_omegaconf.is_supported_union_annotation(type_) == omegaconf_utils.is_supported_union_annotation(type_)
+
+
 def _node_helpers(api: Any, select_one: Any, get_value: Any) -> list:
     cfg = api.OmegaConf.create({"x": 1, "d": {"a": "${x}", "m": "???", "n": None}, "l": [1, {"k": 2}], "i": "${d}"})
 

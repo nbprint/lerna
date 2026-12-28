@@ -2,10 +2,9 @@
 import builtins
 from dataclasses import dataclass
 
-from omegaconf import DictConfig
-
 import lerna
 from lerna.core.config_store import ConfigStore
+from lerna.omegaconf import DictConfig
 
 
 @dataclass

@@ -2,9 +2,8 @@
 # SPDX-License-Identifier: MIT
 from functools import partialmethod
 
-from omegaconf import DictConfig
-
 import lerna
+from lerna.omegaconf import DictConfig
 
 
 class Inner:

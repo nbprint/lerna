@@ -3,7 +3,6 @@
 from pathlib import Path
 from typing import Any
 
-from omegaconf import OmegaConf
 from pytest import mark, param, raises
 
 from lerna import compose, initialize, initialize_config_dir
@@ -14,6 +13,7 @@ from lerna.core.default_element import ConfigDefault, GroupDefault
 from lerna.core.global_hydra import GlobalHydra
 from lerna.core.override_parser.overrides_parser import OverridesParser
 from lerna.errors import ConfigCompositionException, InstantiationException
+from lerna.omegaconf import OmegaConf
 from lerna.test_utils.test_utils import run_python_script
 from lerna.types import RunMode
 from lerna.utils import instantiate

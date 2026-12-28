@@ -5,8 +5,7 @@ from dataclasses import dataclass, field
 from functools import partial
 from typing import Any, NoReturn
 
-from omegaconf import MISSING, DictConfig, ListConfig
-
+from lerna.omegaconf import MISSING, DictConfig, ListConfig
 from lerna.tests.instantiate.module_shadowed_by_function import a_function
 from lerna.utils import instantiate
 

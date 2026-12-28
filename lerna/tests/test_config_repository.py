@@ -4,7 +4,6 @@ import re
 import zipfile
 from typing import Any
 
-from omegaconf import OmegaConf
 from pytest import mark, param, raises
 
 from lerna._internal.config_repository import ConfigRepository
@@ -19,6 +18,7 @@ from lerna.core.default_element import GroupDefault, InputDefault
 from lerna.core.object_type import ObjectType
 from lerna.core.plugins import Plugins
 from lerna.core.singleton import Singleton
+from lerna.omegaconf import OmegaConf
 from lerna.plugins.config_source import ConfigSource
 from lerna.test_utils.config_source_common_tests import ConfigSourceTestSuite
 from lerna.test_utils.test_utils import chdir_hydra_root

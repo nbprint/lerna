@@ -2,9 +2,8 @@
 import logging
 import os
 
-from omegaconf import DictConfig
-
 import lerna
+from lerna.omegaconf import DictConfig
 
 log = logging.getLogger(__name__)
 

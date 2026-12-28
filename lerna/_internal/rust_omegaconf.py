@@ -7,7 +7,8 @@ the package is not installed.
 """
 
 import re
-from typing import Any, ClassVar, get_origin
+from types import UnionType
+from typing import Any, ClassVar, Union, get_args, get_origin
 
 from lerna.lerna import omegaconf as _rust
 
@@ -24,12 +25,18 @@ read_write = _rust.read_write
 is_structured_config = _rust.is_structured_config
 OmegaConfBaseException = _rust.OmegaConfBaseException
 MissingMandatoryValue = _rust.MissingMandatoryValue
+InterpolationKeyError = _rust.InterpolationKeyError
 InterpolationResolutionError = _rust.InterpolationResolutionError
 InterpolationToMissingValueError = _rust.InterpolationToMissingValueError
 
-# The Rust classes raise the builtin errors where omegaconf raises these subclasses.
+ReadonlyConfigError = _rust.ReadonlyConfigError
+ValidationError = _rust.ValidationError
+
+# The Rust classes raise the builtin errors where omegaconf raises these subclasses,
+# and ValidationError for a value of an unsupported type.
 ConfigKeyError = KeyError
 ConfigAttributeError = AttributeError
+UnsupportedValueType = ValidationError
 
 # Every node of a config is one of these.
 Node = (DictConfig, ListConfig, ValueNode)
@@ -60,6 +67,13 @@ def split_key(key: str) -> list[str]:
     others = _KEY_PATH_OTHER.findall(key[first_stop:])
     tokens += [dot_key if dot_key else bracket_key for dot_key, bracket_key in others]
     return tokens
+
+
+def is_supported_union_annotation(type_: Any) -> bool:
+    """Whether an annotation is a union of bool, int, float, str, bytes and None only."""
+    if get_origin(type_) not in (Union, UnionType):
+        return False
+    return all(arg in (bool, int, float, str, bytes, type(None)) for arg in get_args(type_))
 
 
 def is_dict_annotation(type_: Any) -> bool:

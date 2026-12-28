@@ -3,10 +3,9 @@
 import logging
 from typing import Any
 
-from omegaconf import DictConfig
-
 import lerna
 from lerna.experimental.callback import Callback
+from lerna.omegaconf import DictConfig
 from lerna.types import TaskFunction
 from lerna.utils import execution_whitelist
 

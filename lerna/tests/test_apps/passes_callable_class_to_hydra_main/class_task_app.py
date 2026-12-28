@@ -1,8 +1,7 @@
 # SPDX-FileCopyrightText: Contributors to Hydra
 # SPDX-License-Identifier: MIT
-from omegaconf import DictConfig
-
 import lerna
+from lerna.omegaconf import DictConfig
 
 
 class TaskClass:
