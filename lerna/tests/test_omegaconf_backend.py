@@ -1,4 +1,5 @@
 # Copyright (c) Lerna Contributors. All Rights Reserved
+import importlib
 import os
 import subprocess
 import sys
@@ -33,22 +34,30 @@ def test_backend_in_this_process() -> None:
         ("", "emscripten", "rust"),
     ],
 )
-def test_backend_selection(variable: str | None, platform: str, expected: str) -> None:
-    env = {key: value for key, value in os.environ.items() if key != "LERNA_OMEGACONF"}
-    if variable is not None:
-        env["LERNA_OMEGACONF"] = variable
-    code = f"import sys; sys.platform = {platform!r}; import lerna.omegaconf as oc; print(oc.BACKEND, oc.OmegaConf.__module__)"
-    result = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, check=True)
-    backend, module = result.stdout.split()
-    assert backend == expected
-    assert module == BACKENDS[expected].__module__
+def test_backend_selection(monkeypatch: pytest.MonkeyPatch, variable: str | None, platform: str, expected: str) -> None:
+    if variable is None:
+        monkeypatch.delenv("LERNA_OMEGACONF", raising=False)
+    else:
+        monkeypatch.setenv("LERNA_OMEGACONF", variable)
+    monkeypatch.setattr(sys, "platform", platform)
+    try:
+        module = importlib.reload(lerna.omegaconf)
+        assert module.BACKEND == expected
+        assert module.OmegaConf is BACKENDS[expected]
+        assert module.split_key is (rust_omegaconf.split_key if expected == "rust" else omegaconf_utils.split_key)
+    finally:
+        monkeypatch.undo()
+        importlib.reload(lerna.omegaconf)
 
 
-def test_unknown_backend_is_rejected() -> None:
-    env = {**os.environ, "LERNA_OMEGACONF": "yaml"}
-    result = subprocess.run([sys.executable, "-c", "import lerna.omegaconf"], env=env, capture_output=True, text=True, check=False)
-    assert result.returncode != 0
-    assert "LERNA_OMEGACONF must be 'python' or 'rust', got 'yaml'" in result.stderr
+def test_unknown_backend_is_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LERNA_OMEGACONF", "yaml")
+    try:
+        with pytest.raises(ValueError, match="LERNA_OMEGACONF must be 'python' or 'rust', got 'yaml'"):
+            importlib.reload(lerna.omegaconf)
+    finally:
+        monkeypatch.undo()
+        importlib.reload(lerna.omegaconf)
 
 
 def test_rust_backend_without_the_omegaconf_package() -> None:
