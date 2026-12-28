@@ -5,7 +5,6 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from omegaconf import OmegaConf
 
 from lerna import compose, initialize_config_dir
 from lerna._internal.config_loader_impl import ConfigLoaderImpl
@@ -18,6 +17,7 @@ from lerna.errors import (
     MissingConfigException,
     OverrideParseException,
 )
+from lerna.omegaconf import OmegaConf
 from lerna.plugins.completion_plugin import DefaultCompletionPlugin
 from lerna.test_utils.test_utils import normalize_path_for_override, run_python_script, run_with_error
 from lerna.types import RunMode

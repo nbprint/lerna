@@ -2,10 +2,10 @@
 from collections.abc import Callable
 from typing import Any
 
-from omegaconf import DictConfig, OmegaConf
 from pytest import mark, param
 
 from lerna._internal import utils
+from lerna.omegaconf import DictConfig, OmegaConf
 from lerna.tests import data
 
 

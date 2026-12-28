@@ -595,19 +595,27 @@ impl PyOmegaConf {
     /// Select a value by key path such as `a.b[0]`. Returns `default` if the path does
     /// not exist or the value is missing.
     #[staticmethod]
-    #[pyo3(signature = (cfg, key, *, default=None, throw_on_missing=false))]
+    /// With `throw_on_resolution_failure` off, an interpolation that fails gives
+    /// `default` as well.
+    #[pyo3(signature = (cfg, key, *, default=None, throw_on_resolution_failure=true, throw_on_missing=false))]
     fn select(
         py: Python<'_>,
         cfg: &Bound<'_, PyAny>,
         key: &str,
         default: Option<Py<PyAny>>,
+        throw_on_resolution_failure: bool,
         throw_on_missing: bool,
     ) -> PyResult<Py<PyAny>> {
         let (tree, id) = view_of(cfg)?;
         read(py, &tree, |cfg| {
-            let found = cfg
-                .select_node(id, key, throw_on_missing, false)
-                .map_err(to_py_err)?;
+            let found = match cfg.select_node(id, key, throw_on_missing, false) {
+                Err(error)
+                    if !throw_on_resolution_failure && error.kind.is_interpolation_resolution() =>
+                {
+                    None
+                }
+                other => other.map_err(to_py_err)?,
+            };
             match found {
                 Some(Resolved::Node(node)) if cfg.is_missing(node) => {
                     Ok(default.unwrap_or_else(|| py.None()))
@@ -644,6 +652,22 @@ impl PyOmegaConf {
     fn resolve(py: Python<'_>, cfg: &Bound<'_, PyAny>) -> PyResult<()> {
         let (tree, id) = view_of(cfg)?;
         write(py, &tree, |cfg| cfg.resolve(id))
+    }
+
+    /// Register a resolver under the name OmegaConf 2.4 gives this call. The
+    /// annotations of the resolver are not checked, whatever `annotation_validation` is.
+    #[staticmethod]
+    #[pyo3(signature = (name, resolver, *, replace=false, use_cache=false, annotation_validation=None))]
+    fn register_resolver(
+        py: Python<'_>,
+        name: &str,
+        resolver: Py<PyAny>,
+        replace: bool,
+        use_cache: bool,
+        annotation_validation: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<()> {
+        let _ = annotation_validation;
+        Self::register_new_resolver(py, name, resolver, replace, use_cache)
     }
 
     /// Register a callable as the resolver behind `${name:arg1,arg2}`.

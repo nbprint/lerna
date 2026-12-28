@@ -16,7 +16,7 @@ pub(crate) type Memo = HashSet<NodeId>;
 
 /// Split a key path into its components: `a.b[c].d` is `a`, `b`, `c`, `d`. A leading
 /// dot yields an empty component.
-pub(crate) fn split_key(key: &str) -> Vec<String> {
+pub fn split_key(key: &str) -> Vec<String> {
     let bytes = key.as_bytes();
     let mut pos = 0;
     while bytes.get(pos) == Some(&b'.') {

@@ -9,7 +9,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyString};
 
 use lerna::config::ConfigValue;
-use lerna::omegaconf::{Config, NodeId, ObjectType, Type, TypeSpec};
+use lerna::omegaconf::{Config, NodeId, ObjectType, Resolved, Type, TypeSpec};
 
 use super::{
     key_of, leaf_to_py, locate, node_view, read, schema, view_of, write,
@@ -519,6 +519,126 @@ macro_rules! node_methods {
 }
 
 /// The methods of a node that has items. The class must have `at(py)`.
+/// One step of a key path, as `_select_one` of omegaconf takes it: the item of a
+/// container under a key, without resolving it. `None` when there is no such item.
+fn select_one(
+    cfg: &Config,
+    id: NodeId,
+    key: &str,
+    throw_on_missing: bool,
+    throw_on_type_error: bool,
+) -> PyResult<Option<NodeId>> {
+    if cfg.is_none(id) {
+        return Ok(None);
+    }
+    let child = if cfg.is_list(id) {
+        match key.parse::<usize>() {
+            Ok(index) if index < cfg.len(id) => cfg.child(id, key),
+            Ok(_) => None,
+            Err(_) if key.parse::<i64>().is_ok() => None,
+            Err(_) if throw_on_type_error => {
+                return Err(PyTypeError::new_err(format!(
+                    "Index '{key}' (str) is not an int"
+                )));
+            }
+            Err(_) => None,
+        }
+    } else {
+        cfg.child(id, key)
+    };
+    match child {
+        Some(child) if throw_on_missing && cfg.is_missing(child) => Err(
+            MissingMandatoryValue::new_err(format!(
+                "Missing mandatory value: {}",
+                cfg.full_key(child)
+            )),
+        ),
+        other => Ok(other),
+    }
+}
+
+/// The node an interpolation node resolves to, or the node itself when it is not an
+/// interpolation. A computed value is put in a new node with the same parent and
+/// key. `None` when the interpolation fails and `throw` is off.
+fn dereference(
+    py: Python<'_>,
+    tree: &Py<PyTree>,
+    id: NodeId,
+    throw: bool,
+) -> PyResult<Option<NodeId>> {
+    let resolved = read(py, tree, |cfg| {
+        if !cfg.is_interpolation(id) {
+            return Ok(Some(Resolved::Node(id)));
+        }
+        match cfg.deref(id) {
+            Ok(resolved) => Ok(Some(resolved)),
+            Err(error) if !throw && error.kind.is_interpolation_resolution() => Ok(None),
+            Err(error) => Err(super::to_py_err(error)),
+        }
+    })?;
+    match resolved {
+        None => Ok(None),
+        Some(Resolved::Node(node)) => Ok(Some(node)),
+        Some(Resolved::Value(value)) => write(py, tree, |cfg| cfg.wrap_like(id, &value)).map(Some),
+    }
+}
+
+/// `_select_impl` of omegaconf: follow a key path such as `a.b[0]` from a container
+/// and give the container that holds the last key, the last key, and the node under
+/// it with its interpolation resolved. All three are `None` when the path leaves the
+/// config before its last key, and the node is `None` when the last key is absent.
+pub(crate) fn select_impl(
+    py: Python<'_>,
+    tree: &Py<PyTree>,
+    id: NodeId,
+    key: &str,
+    throw_on_missing: bool,
+    throw_on_resolution_failure: bool,
+) -> PyResult<(Py<PyAny>, Py<PyAny>, Py<PyAny>)> {
+    let view = |node: NodeId| read(py, tree, |cfg| any_view(py, tree.clone_ref(py), cfg, node));
+    let text = |text: &str| -> PyResult<Py<PyAny>> {
+        Ok(text.into_pyobject(py)?.into_any().unbind())
+    };
+    if key.is_empty() {
+        return Ok((view(id)?, text("")?, view(id)?));
+    }
+    let nothing = || (py.None(), py.None(), py.None());
+    let split = lerna::omegaconf::split_key(key);
+    let (last_key, parents) = split.split_last().expect("a key has at least one part");
+    let mut root = id;
+    for (position, part) in parents.iter().enumerate() {
+        let child = read(py, tree, |cfg| {
+            select_one(cfg, root, part, throw_on_missing, throw_on_resolution_failure)
+        })?;
+        let Some(child) = child else {
+            return Ok(nothing());
+        };
+        let Some(node) = dereference(py, tree, child, throw_on_resolution_failure)? else {
+            return Ok(nothing());
+        };
+        if !read(py, tree, |cfg| Ok(cfg.is_container(node)))? {
+            return Err(PyTypeError::new_err(format!(
+                "Error trying to access {key}: node `{}` is not a container and thus cannot contain `{}`",
+                split[..=position].join("."),
+                split[position + 1]
+            )));
+        }
+        root = node;
+    }
+    let child = read(py, tree, |cfg| {
+        select_one(cfg, root, last_key, throw_on_missing, throw_on_resolution_failure)
+    })?;
+    let node = match child {
+        Some(child) => dereference(py, tree, child, throw_on_resolution_failure)?,
+        None => None,
+    };
+    let node = match node {
+        Some(node) => view(node)?,
+        None => py.None(),
+    };
+    Ok((view(root)?, text(last_key)?, node))
+}
+
 macro_rules! container_methods {
     ($class:ty) => {
         #[pymethods]
@@ -544,6 +664,27 @@ macro_rules! container_methods {
                     validate_access,
                     throw_on_missing_value,
                     throw_on_missing_key,
+                )
+            }
+
+            #[pyo3(signature = (key, throw_on_missing, throw_on_resolution_failure, memo=None))]
+            fn _select_impl(
+                &self,
+                py: Python<'_>,
+                key: &str,
+                throw_on_missing: bool,
+                throw_on_resolution_failure: bool,
+                memo: Option<&Bound<'_, PyAny>>,
+            ) -> PyResult<(Py<PyAny>, Py<PyAny>, Py<PyAny>)> {
+                let _ = memo;
+                let (tree, id) = self.at(py)?;
+                $crate::omegaconf::node::select_impl(
+                    py,
+                    &tree,
+                    id,
+                    key,
+                    throw_on_missing,
+                    throw_on_resolution_failure,
                 )
             }
 

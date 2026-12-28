@@ -17,15 +17,27 @@ if BACKEND not in ("python", "rust"):
 
 if TYPE_CHECKING or BACKEND == "python":
     from omegaconf import MISSING, AnyNode, Container, DictConfig, ListConfig, Node, OmegaConf, SCMode, _impl, flag_override, open_dict, read_write
-    from omegaconf._utils import _get_value, is_dict_annotation, is_list_annotation, is_structured_config, split_key, type_str
+    from omegaconf._utils import (
+        _get_value,
+        is_dict_annotation,
+        is_list_annotation,
+        is_structured_config,
+        is_supported_union_annotation,
+        split_key,
+        type_str,
+    )
     from omegaconf.basecontainer import BaseContainer
     from omegaconf.errors import (
         ConfigAttributeError,
         ConfigKeyError,
+        InterpolationKeyError,
         InterpolationResolutionError,
         InterpolationToMissingValueError,
         MissingMandatoryValue,
         OmegaConfBaseException,
+        ReadonlyConfigError,
+        UnsupportedValueType,
+        ValidationError,
     )
     from omegaconf.omegaconf import _select_one
 
@@ -43,6 +55,7 @@ else:
         ConfigKeyError,
         Container,
         DictConfig,
+        InterpolationKeyError,
         InterpolationResolutionError,
         InterpolationToMissingValueError,
         ListConfig,
@@ -50,7 +63,10 @@ else:
         Node,
         OmegaConf,
         OmegaConfBaseException,
+        ReadonlyConfigError,
         SCMode,
+        UnsupportedValueType,
+        ValidationError,
         _get_value,
         _impl,
         _schema_validation,
@@ -60,6 +76,7 @@ else:
         is_dict_annotation,
         is_list_annotation,
         is_structured_config,
+        is_supported_union_annotation,
         open_dict,
         read_write,
         split_key,
@@ -75,6 +92,7 @@ __all__ = [
     "ConfigKeyError",
     "Container",
     "DictConfig",
+    "InterpolationKeyError",
     "InterpolationResolutionError",
     "InterpolationToMissingValueError",
     "ListConfig",
@@ -82,7 +100,10 @@ __all__ = [
     "Node",
     "OmegaConf",
     "OmegaConfBaseException",
+    "ReadonlyConfigError",
     "SCMode",
+    "UnsupportedValueType",
+    "ValidationError",
     "_get_value",
     "_impl",
     "_schema_validation",
@@ -92,6 +113,7 @@ __all__ = [
     "is_dict_annotation",
     "is_list_annotation",
     "is_structured_config",
+    "is_supported_union_annotation",
     "open_dict",
     "read_write",
     "split_key",

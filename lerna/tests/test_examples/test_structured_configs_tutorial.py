@@ -4,9 +4,9 @@ from pathlib import Path
 from textwrap import dedent
 from typing import Any
 
-from omegaconf import OmegaConf
 from pytest import mark
 
+from lerna.omegaconf import OmegaConf
 from lerna.test_utils.test_utils import (
     chdir_hydra_root,
     normalize_path_for_override,

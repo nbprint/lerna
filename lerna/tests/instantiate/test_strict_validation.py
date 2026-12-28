@@ -6,17 +6,20 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import attr
-from omegaconf import MISSING, DictConfig, ListConfig, OmegaConf
-from omegaconf._utils import is_supported_union_annotation
-from omegaconf.errors import (
-    InterpolationResolutionError,
-    UnsupportedValueType,
-    ValidationError,
-)
 from pytest import mark, param, raises
 
 from lerna._internal.instantiate import _instantiate2 as instantiate_impl
 from lerna.errors import InstantiationException
+from lerna.omegaconf import (
+    MISSING,
+    DictConfig,
+    InterpolationResolutionError,
+    ListConfig,
+    OmegaConf,
+    UnsupportedValueType,
+    ValidationError,
+    is_supported_union_annotation,
+)
 from lerna.utils import instantiate
 
 requires_validation = mark.skipif(instantiate_impl._validate is None, reason="OmegaConf lacks strict schema validation")

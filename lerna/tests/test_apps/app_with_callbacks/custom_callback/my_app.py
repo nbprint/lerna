@@ -3,11 +3,10 @@
 import logging
 from typing import Any
 
-from omegaconf import DictConfig, OmegaConf
-
 import lerna
 from lerna.core.utils import JobReturn
 from lerna.experimental.callback import Callback
+from lerna.omegaconf import DictConfig, OmegaConf
 from lerna.utils import execution_whitelist
 
 log = logging.getLogger(__name__)

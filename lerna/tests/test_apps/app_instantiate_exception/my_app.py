@@ -6,11 +6,10 @@ from enum import Enum
 from types import TracebackType
 from typing import Any
 
-from omegaconf import MISSING
-
 import lerna
 from lerna.core.config_store import ConfigStore
 from lerna.errors import InstantiationException
+from lerna.omegaconf import MISSING
 from lerna.utils import UNSAFE_DISABLE_EXECUTION_CHECKS, instantiate
 
 

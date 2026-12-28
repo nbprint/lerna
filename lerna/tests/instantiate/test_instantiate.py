@@ -20,9 +20,6 @@ from textwrap import dedent
 from typing import Any, cast
 from unittest.mock import NonCallableMock
 
-from omegaconf import MISSING, AnyNode, DictConfig, ListConfig, MissingMandatoryValue, OmegaConf, read_write
-from omegaconf._utils import is_supported_union_annotation
-from omegaconf.errors import ReadonlyConfigError, UnsupportedValueType, ValidationError
 from pytest import MonkeyPatch, fixture, mark, param, raises, skip, warns
 
 import lerna
@@ -31,6 +28,19 @@ from lerna._internal.execution_policy import UNSAFE_DISABLE_EXECUTION_CHECKS
 from lerna._internal.instantiate import _instantiate2
 from lerna._internal.instantiate._instantiate2 import _resolve_target
 from lerna.errors import InstantiationException
+from lerna.omegaconf import (
+    MISSING,
+    AnyNode,
+    DictConfig,
+    ListConfig,
+    MissingMandatoryValue,
+    OmegaConf,
+    ReadonlyConfigError,
+    UnsupportedValueType,
+    ValidationError,
+    is_supported_union_annotation,
+    read_write,
+)
 from lerna.test_utils.test_utils import assert_multiline_regex_search
 from lerna.tests.instantiate import (
     AClass,

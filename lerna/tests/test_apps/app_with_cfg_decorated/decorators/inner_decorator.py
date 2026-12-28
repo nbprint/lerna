@@ -2,7 +2,7 @@
 
 from functools import wraps
 
-from omegaconf import DictConfig
+from lerna.omegaconf import DictConfig
 
 
 def inner_decorator(func):  # type: ignore[no-untyped-def]

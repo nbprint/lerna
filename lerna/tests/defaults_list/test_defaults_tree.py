@@ -3,7 +3,6 @@ import re
 from textwrap import dedent
 from typing import Any
 
-from omegaconf import OmegaConf
 from pytest import mark, param, raises
 
 from lerna.core.default_element import (
@@ -14,6 +13,7 @@ from lerna.core.default_element import (
 )
 from lerna.core.plugins import Plugins
 from lerna.errors import ConfigCompositionException
+from lerna.omegaconf import OmegaConf
 from lerna.test_utils.test_utils import chdir_hydra_root
 from lerna.tests.defaults_list import _test_defaults_tree_impl
 

@@ -5,7 +5,6 @@ from textwrap import dedent
 from typing import Any
 from unittest.mock import Mock
 
-from omegaconf import DictConfig, OmegaConf
 from pytest import mark, raises
 
 from lerna import TaskFunction
@@ -15,6 +14,7 @@ from lerna._internal.utils import create_config_search_path
 from lerna.core.config_loader import ConfigLoader
 from lerna.core.plugins import Plugins
 from lerna.core.utils import JobReturn, _check_hydra_context
+from lerna.omegaconf import DictConfig, OmegaConf
 from lerna.plugins.launcher import Launcher
 from lerna.plugins.sweeper import Sweeper
 from lerna.test_utils.test_utils import chdir_hydra_root

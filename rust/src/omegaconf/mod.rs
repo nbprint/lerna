@@ -25,6 +25,7 @@ pub mod yaml;
 pub use config::{Config, NodeId, Resolved, Type, TypeSpec};
 pub use errors::{ErrorKind, OmegaConfError, Result};
 pub use flags::Flags;
+pub use interpolation::split_key;
 pub use merge::ListMergeMode;
 pub use resolvers::{
     clear_resolver, clear_resolvers, has_resolver, register_resolver, ResolverContext,

@@ -9,7 +9,6 @@ from inspect import signature
 from pathlib import Path
 from typing import Any
 
-from omegaconf import MISSING, OmegaConf
 from pytest import fixture, mark, param, raises, warns
 
 from lerna import (
@@ -33,6 +32,7 @@ from lerna.errors import (
     HydraException,
     OverrideParseException,
 )
+from lerna.omegaconf import MISSING, OmegaConf
 from lerna.test_utils.test_utils import chdir_hydra_root
 from lerna.types import RunMode
 

@@ -105,6 +105,16 @@ impl Config {
         self.node(id).flags.entries()
     }
 
+    /// A new node holding `value`, with the parent and the key of node `like`. The
+    /// parent does not list it.
+    pub fn wrap_like(&mut self, like: NodeId, value: &ConfigValue) -> Result<NodeId> {
+        let node = self.wrap(&TypeSpec::any(), value)?;
+        let key = self.key_of(like);
+        self.nodes[node.0].parent = self.nodes[like.0].parent;
+        self.nodes[node.0].detached_key = key;
+        Ok(node)
+    }
+
     /// Put the items of list `id` in a new order: position `i` gets the item that was
     /// at `order[i]`.
     pub fn reorder(&mut self, id: NodeId, order: &[usize]) -> Result<()> {
@@ -234,6 +244,23 @@ mod tests {
         assert_eq!(cfg.missing_keys(cfg.root()), ["m.x", "m.y[1]"]);
         cfg.set_flag(l, "readonly", Some(true));
         assert!(cfg.reorder(l, &[0, 1, 2]).is_err());
+    }
+
+    #[test]
+    fn test_wrap_like() {
+        let mut cfg = Config::from_yaml("x: 1\na: {b: '${x}'}").unwrap();
+        let a = cfg.child(cfg.root(), "a").unwrap();
+        let b = cfg.child(a, "b").unwrap();
+        let node = cfg
+            .wrap_like(b, &ConfigValue::String("${x}".into()))
+            .unwrap();
+        assert_eq!(cfg.full_key(node), "a.b");
+        assert_eq!(cfg.parent(node), Some(a));
+        assert_eq!(cfg.child(a, "b"), Some(b));
+        assert_eq!(
+            cfg.to_container(node, true, false).unwrap(),
+            ConfigValue::Int(1)
+        );
     }
 
     #[test]

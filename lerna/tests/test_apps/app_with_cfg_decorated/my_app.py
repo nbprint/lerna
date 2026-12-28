@@ -1,8 +1,7 @@
 # Copyright (c) Facebook, Inc. and its affiliates. All Rights Reserved
 
-from omegaconf import DictConfig
-
 import lerna
+from lerna.omegaconf import DictConfig
 from lerna.tests.test_apps.app_with_cfg_decorated.decorators.inner_decorator import (
     inner_decorator,
 )

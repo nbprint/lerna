@@ -6,11 +6,11 @@ import shutil
 from pathlib import Path
 from typing import Any
 
-from omegaconf import OmegaConf
 from pytest import fixture, mark
 
 from lerna._internal.utils import _get_rerun_overrides
 from lerna.core.override_parser.types import Quote, QuotedString
+from lerna.omegaconf import OmegaConf
 from lerna.test_utils.test_utils import normalize_path_for_override, run_python_script
 
 

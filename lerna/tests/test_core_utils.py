@@ -8,13 +8,13 @@ import traceback
 from pathlib import Path
 from typing import Any, cast
 
-from omegaconf import OmegaConf, open_dict
 from pytest import importorskip, mark, raises
 
 from lerna._internal.config_loader_impl import ConfigLoaderImpl
 from lerna._internal.utils import create_config_search_path
 from lerna.core import utils
 from lerna.core.hydra_config import HydraConfig
+from lerna.omegaconf import OmegaConf, open_dict
 from lerna.test_utils.test_utils import normalize_path_for_override
 from lerna.types import HydraContext, RunMode
 

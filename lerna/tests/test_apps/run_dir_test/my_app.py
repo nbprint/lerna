@@ -2,10 +2,9 @@
 import time
 from pathlib import Path
 
-from omegaconf import DictConfig
-
 import lerna
 from lerna.core.hydra_config import HydraConfig
+from lerna.omegaconf import DictConfig
 from lerna.utils import get_original_cwd
 
 

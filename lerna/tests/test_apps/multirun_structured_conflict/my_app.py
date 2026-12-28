@@ -1,10 +1,9 @@
 # Copyright (c) Facebook, Inc. and its affiliates. All Rights Reserved
 from dataclasses import dataclass
 
-from omegaconf import MISSING, DictConfig
-
 import lerna
 from lerna.core.config_store import ConfigStore
+from lerna.omegaconf import MISSING, DictConfig
 
 
 @dataclass

@@ -12,7 +12,6 @@ from textwrap import dedent
 from typing import Any, cast
 from unittest.mock import Mock, patch
 
-from omegaconf import DictConfig, OmegaConf
 from pytest import mark, param, raises, warns
 
 from lerna import MissingConfigException, main
@@ -26,6 +25,7 @@ from lerna.core.override_parser.types import Override
 from lerna.core.plugins import Plugins
 from lerna.errors import ConfigCompositionException
 from lerna.experimental.callback import Callback
+from lerna.omegaconf import DictConfig, OmegaConf
 from lerna.test_utils.test_utils import (
     TSweepRunner,
     TTaskRunner,

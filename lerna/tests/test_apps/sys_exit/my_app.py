@@ -1,9 +1,8 @@
 # Copyright (c) Facebook, Inc. and its affiliates. All Rights Reserved
 import sys
 
-from omegaconf import DictConfig
-
 import lerna
+from lerna.omegaconf import DictConfig
 
 
 @lerna.main()

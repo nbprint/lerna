@@ -10,9 +10,9 @@ try:
     from _pytest.python_api import RaisesContext
 except ImportError:
     from _pytest.raises import RaisesExc as RaisesContext  # type: ignore
-from omegaconf import DictConfig, OmegaConf
 from pytest import mark, raises
 
+from lerna.omegaconf import DictConfig, OmegaConf
 from lerna.test_utils.test_utils import (
     TSweepRunner,
     TTaskRunner,

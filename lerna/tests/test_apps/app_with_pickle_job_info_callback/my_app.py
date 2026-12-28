@@ -5,10 +5,9 @@ import pickle
 from pathlib import Path
 from typing import Any
 
-from omegaconf import DictConfig
-
 import lerna
 from lerna.core.hydra_config import HydraConfig
+from lerna.omegaconf import DictConfig
 from lerna.utils import execution_whitelist
 
 log = logging.getLogger(__name__)

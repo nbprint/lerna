@@ -1,8 +1,7 @@
 # Copyright (c) Facebook, Inc. and its affiliates. All Rights Reserved
-from omegaconf import DictConfig
-
 import lerna
 from lerna.core.hydra_config import HydraConfig
+from lerna.omegaconf import DictConfig
 
 
 @lerna.main()
