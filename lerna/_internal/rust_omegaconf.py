@@ -7,6 +7,7 @@ the package is not installed.
 """
 
 import re
+from collections.abc import MutableMapping, Sequence
 from types import UnionType
 from typing import Any, ClassVar, Union, get_args, get_origin
 
@@ -23,6 +24,11 @@ flag_override = _rust.flag_override
 open_dict = _rust.open_dict
 read_write = _rust.read_write
 is_structured_config = _rust.is_structured_config
+
+# As in omegaconf, where DictConfig is a MutableMapping and ListConfig a Sequence.
+MutableMapping.register(DictConfig)
+Sequence.register(ListConfig)
+
 OmegaConfBaseException = _rust.OmegaConfBaseException
 MissingMandatoryValue = _rust.MissingMandatoryValue
 InterpolationKeyError = _rust.InterpolationKeyError
@@ -126,8 +132,8 @@ def _select_one(c: Any, key: str, throw_on_missing: bool, throw_on_type_error: b
 
 
 def AnyNode(value: Any = None, flags: dict[str, bool] | None = None) -> Any:
-    """A node that holds one value, in a config of its own."""
-    return OmegaConf.create({"value": value}, flags=flags)._get_node("value")
+    """A node that holds one value and has no parent."""
+    return OmegaConf._any_node(value, flags)
 
 
 class BaseContainer:

@@ -18,6 +18,12 @@ use lerna::ObjectType;
 pub(crate) fn config_value_to_py(py: Python, value: &ConfigValue) -> PyResult<Py<PyAny>> {
     match value {
         ConfigValue::Null => Ok(py.None()),
+        ConfigValue::Object(object) => match object.value.downcast_ref::<Py<PyAny>>() {
+            Some(value) => Ok(value.clone_ref(py)),
+            None => Err(pyo3::exceptions::PyTypeError::new_err(format!(
+                "{object:?} is not a Python object"
+            ))),
+        },
         ConfigValue::Bool(b) => Ok((*b).into_pyobject(py)?.to_owned().into_any().unbind()),
         ConfigValue::Int(i) => Ok((*i).into_pyobject(py)?.to_owned().into_any().unbind()),
         ConfigValue::Float(f) => Ok((*f).into_pyobject(py)?.to_owned().into_any().unbind()),

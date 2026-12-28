@@ -8,6 +8,7 @@ Tests are adapted from omry/omegaconf test suite.
 import copy
 import enum
 import inspect
+import io
 import pathlib
 import pickle
 import sys
@@ -997,6 +998,10 @@ def _node_cases() -> list:
         "missing_required": on(["a"], lambda oc, cfg, node: node._get_node("m", throw_on_missing_value=True)),
         "container_node": on(["a"], lambda oc, cfg, node: node._get_node("l")),
         "list_node": on(["a", "l"], lambda oc, cfg, node: (node._get_node(0)._value(), node._get_node(-1))),
+        "equal_in_another_order": lambda oc: [
+            oc.OmegaConf.create({"a": 1, "b": {"c": 2, "d": 3}}) == other
+            for other in [{"b": {"d": 3, "c": 2}, "a": 1}, oc.OmegaConf.create({"b": {"d": 3, "c": 2}, "a": 1}), {"b": {"d": 3}, "a": 1}]
+        ],
         "list_node_out_of_range": on(["a", "l"], lambda oc, cfg, node: node._get_node(9)),
         "parent_container": on(["a", "l"], lambda oc, cfg, node: (node._get_parent_container(), cfg._get_parent_container())),
         "typed_leaf": on(
@@ -1110,6 +1115,220 @@ def _node_cases() -> list:
         ),
     }
     return [pytest.param(case, id=name) for name, case in cases.items()]
+
+
+class Opaque:
+    """A value of a type that a config does not support."""
+
+
+def _object_cases() -> list:
+    def create(oc: Any, value: Any) -> Any:
+        return oc.OmegaConf.create({"a": {"b": 1}, "items": [1]}, flags={"allow_objects": True})
+
+    def stored(read: Any) -> Any:
+        def run(oc: Any) -> Any:
+            value = Opaque()
+            return read(oc, create(oc, value), value)
+
+        return run
+
+    def set_item(oc: Any, cfg: Any, value: Any) -> Any:
+        cfg.a.b = value
+        return cfg.a.b is value
+
+    def append(oc: Any, cfg: Any, value: Any) -> Any:
+        cfg["items"].append(value)
+        cfg["items"].insert(0, value)
+        cfg["items"][1] = value
+        return [item is value for item in cfg["items"]]
+
+    def nested(oc: Any, cfg: Any, value: Any) -> Any:
+        cfg.a.c = {"deep": [value]}
+        return cfg.a.c.deep[0] is value
+
+    def to_container(oc: Any, cfg: Any, value: Any) -> Any:
+        cfg.a.b = value
+        return oc.OmegaConf.to_container(cfg)["a"]["b"] is value
+
+    def through_interpolation(oc: Any, cfg: Any, value: Any) -> Any:
+        cfg.a.b = value
+        cfg.ref = "${a.b}"
+        return cfg.ref is value
+
+    def node_value(oc: Any, cfg: Any, value: Any) -> Any:
+        cfg.a.b = value
+        return cfg.a._get_node("b")._value() is value
+
+    def copied(oc: Any, cfg: Any, value: Any) -> Any:
+        cfg.a.b = value
+        return oc.OmegaConf.is_config(copy.copy(cfg).a)
+
+    def without_flag(oc: Any) -> Any:
+        with pytest.raises(oc.ValidationError):
+            oc.OmegaConf.create({"a": 1}).a = Opaque()
+
+    def create_without_flag(oc: Any) -> Any:
+        with pytest.raises(oc.ValidationError):
+            oc.OmegaConf.create({"a": Opaque()})
+
+    def create_with_flag(oc: Any) -> Any:
+        value = Opaque()
+        cfg = oc.OmegaConf.create({"a": value, "items": [value]}, flags={"allow_objects": True})
+        return cfg.a is value, cfg["items"][0] is value
+
+    def flag_on_parent(oc: Any) -> Any:
+        value = Opaque()
+        cfg = oc.OmegaConf.create({"a": {"b": 1}})
+        cfg._set_flag("allow_objects", True)
+        cfg.a.b = value
+        return cfg.a.b is value
+
+    cases = {
+        "set_item": stored(set_item),
+        "list_items": stored(append),
+        "nested": stored(nested),
+        "to_container": stored(to_container),
+        "through_interpolation": stored(through_interpolation),
+        "node_value": stored(node_value),
+        "copied": stored(copied),
+        "without_flag": without_flag,
+        "create_without_flag": create_without_flag,
+        "create_with_flag": create_with_flag,
+        "flag_on_parent": flag_on_parent,
+    }
+    return [pytest.param(case, id=name) for name, case in cases.items()]
+
+
+class TestObjects:
+    """Values of unsupported types, which a node with the allow_objects flag keeps as they are."""
+
+    @pytest.mark.parametrize("case", _object_cases())
+    def test_same_as_omegaconf(self, case: Any) -> None:
+        import omegaconf
+
+        assert TestNodeApi.outcome(case, rust_omegaconf) == TestNodeApi.outcome(case, omegaconf)
+
+    def test_resolver_returns_an_object(self) -> None:
+        value = Opaque()
+        OmegaConf.register_new_resolver("test_rust.object", lambda: value, replace=True)
+        cfg = OmegaConf.create({"a": "${test_rust.object:}"})
+        assert cfg.a is value
+        assert OmegaConf.to_container(cfg, resolve=True) == {"a": value}
+
+    def test_any_node_keeps_a_structured_config_instance(self) -> None:
+        user = User(name="n")
+        node = OmegaConf._any_node(user, {"allow_objects": True})
+        assert node._value() is user
+        assert node._get_parent() is None
+        assert node._key() is None
+        assert node._get_flag("allow_objects") is True
+        with pytest.raises(rust_omegaconf.ValidationError, match="Unsupported value type"):
+            OmegaConf._any_node(Opaque())
+        assert OmegaConf._any_node(3)._value() == 3
+        assert OmegaConf._any_node()._is_none()
+
+
+class TestRawNodes:
+    """What lerna's instantiate uses to build a config from nodes it already has."""
+
+    def test_put_node(self) -> None:
+        cfg = OmegaConf.create({"a": {"b": 1}, "items": [1, 2]})
+        cfg._set_flag("readonly", True)
+        node = OmegaConf._any_node(User(name="n"), {"allow_objects": True})
+        cfg.a._put_node("b", node)
+        assert isinstance(cfg.a.b, User)
+        assert cfg.a._get_node("b")._get_full_key(None) == "a.b"
+
+        other = OmegaConf.create({"x": {"y": 2}})
+        cfg["items"]._put_node(2, other.x)
+        assert OmegaConf.to_container(cfg["items"]) == [1, 2, {"y": 2}]
+        assert other.x._get_full_key(None) == "items[2]"
+        with pytest.raises(IndexError):
+            cfg["items"]._put_node(9, OmegaConf._any_node(1))
+
+    def test_put_nodes(self) -> None:
+        cfg = OmegaConf.create({"items": [1, 2, 3]})
+        first, second = OmegaConf._any_node("a"), OmegaConf._any_node("${items.0}")
+        cfg["items"]._put_nodes([first, second])
+        assert cfg["items"] == ["a", "a"]
+        assert second._get_full_key(None) == "items[1]"
+        with pytest.raises(TypeError):
+            cfg._put_nodes([first])
+
+    def test_flags_root(self) -> None:
+        cfg = OmegaConf.create({"a": {"b": 1}})
+        cfg._set_flag("readonly", True)
+        assert cfg.a._get_flag("readonly") is True
+        assert not cfg.a._is_flags_root()
+        cfg.a._set_flags_root(True)
+        assert cfg.a._is_flags_root()
+        assert cfg.a._get_flag("readonly") is None
+        cfg.a.b = 2
+        assert cfg.a.b == 2
+
+    def test_attributes_are_kept_with_the_config_and_not_copied(self) -> None:
+        cfg = OmegaConf.create({"a": {"b": "${test_rust.attribute:}"}})
+        cfg._attributes()["value"] = 7
+        assert cfg.a._attributes() == {"value": 7}
+        assert copy.deepcopy(cfg)._attributes() == {}
+        OmegaConf.register_new_resolver("test_rust.attribute", lambda *, _root_: _root_._attributes()["value"], replace=True)
+        assert cfg.a.b == 7
+
+    def test_private_merge_with(self) -> None:
+        cfg = OmegaConf.create({"a": 1, "items": [1]})
+        cfg._merge_with({"b": 2})
+        cfg["items"]._merge_with([3, 4])
+        assert cfg == {"a": 1, "b": 2, "items": [3, 4]}
+
+
+def _constructor_cases() -> list:
+    def saved(oc: Any, obj: Any) -> str:
+        out = io.StringIO()
+        oc.OmegaConf.save(obj, out)
+        return out.getvalue()
+
+    def flag_on_value_node(oc: Any) -> Any:
+        cfg = oc.OmegaConf.create({"a": {"b": 1}})
+        node = cfg.a._get_node("b")
+        oc.OmegaConf.set_readonly(node, True)
+        return oc.OmegaConf.is_readonly(node), oc.OmegaConf.is_readonly(cfg.a), node._get_flag("readonly")
+
+    def described(cfg: Any) -> Any:
+        return cfg._is_none(), cfg._is_missing(), cfg._metadata.ref_type is User, cfg._metadata.optional
+
+    cases = {
+        "none_of_a_class": lambda oc: described(oc.DictConfig(None, ref_type=User)),
+        "missing_of_a_class": lambda oc: described(oc.DictConfig("???", ref_type=User)),
+        "none_with_flags": lambda oc: oc.DictConfig(None, ref_type=User, flags={"allow_objects": True})._get_flag("allow_objects"),
+        "instance_of_the_class": lambda oc: oc.DictConfig(User(name="t"), ref_type=User),
+        "dict_for_the_class": lambda oc: oc.DictConfig({"name": "t"}, ref_type=User),
+        "wrong_field_type": lambda oc: oc.DictConfig({"age": "x"}, ref_type=User),
+        "none_when_not_optional": lambda oc: oc.DictConfig(None, ref_type=User, is_optional=False),
+        "dict_element_type": lambda oc: oc.DictConfig({"a": "1"}, element_type=int),
+        "dict_element_type_mismatch": lambda oc: oc.DictConfig({"a": "x"}, element_type=int),
+        "ref_type_any": lambda oc: oc.DictConfig({"a": 1}, ref_type=Any),
+        "list_element_type": lambda oc: oc.ListConfig(["1", 2], element_type=int),
+        "list_element_type_mismatch": lambda oc: oc.ListConfig(["x"], element_type=int),
+        "none_list": lambda oc: oc.ListConfig(None, element_type=int)._is_none(),
+        "dict_flags": lambda oc: oc.DictConfig({"a": 1}, flags={"readonly": True})._get_flag("readonly"),
+        "to_yaml_of_a_dict": lambda oc: oc.OmegaConf.to_yaml({"a": [1, {"b": "x"}]}),
+        "to_yaml_of_a_list": lambda oc: oc.OmegaConf.to_yaml([1, 2]),
+        "to_yaml_of_a_class": lambda oc: oc.OmegaConf.to_yaml(User),
+        "save_a_dict": lambda oc: saved(oc, {"x": {"y": True}}),
+        "save_an_instance": lambda oc: saved(oc, User(name="t")),
+        "flag_on_value_node": flag_on_value_node,
+    }
+    return [pytest.param(case, id=name) for name, case in cases.items()]
+
+
+class TestConstructors:
+    """DictConfig and ListConfig created with a type, and functions that take a plain dict."""
+
+    @pytest.mark.parametrize("case", _constructor_cases())
+    def test_same_as_omegaconf(self, case: Any) -> None:
+        import omegaconf
+
+        assert TestNodeApi.outcome(case, rust_omegaconf) == TestNodeApi.outcome(case, omegaconf)
 
 
 class TestNodeApi:

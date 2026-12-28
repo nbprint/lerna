@@ -1,20 +1,20 @@
 // Copyright (c) Lerna Contributors. All Rights Reserved
 //! PyDictConfig - Python bindings for a dict node of a config
 
+use std::collections::HashMap;
+
 use pyo3::exceptions::{PyAttributeError, PyKeyError, PyTypeError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyIterator, PyList, PyTuple};
 
-use lerna::config::{ConfigDict, ConfigValue};
-use lerna::omegaconf::{
-    Config, ErrorKind, Input, ListMergeMode, NodeId, ObjectType, TypeSpec,
-};
+use lerna::omegaconf::{Config, ErrorKind, ListMergeMode, NodeId, ObjectType};
 
 use super::copy::{deep_copy, reduce};
 use super::node::raw_item;
-use super::omegaconf::to_config;
+use super::omegaconf::{construct, to_config};
 use super::{
-    equals, key_of, locate, read, resolved_to_py, schema::to_input, to_py_err, write,
+    allows_objects, equals, key_of, locate, read, resolved_to_py,
+    schema::to_input_with, to_py_err, write,
     MissingMandatoryValue, PyContainer, PyTree,
 };
 
@@ -46,7 +46,7 @@ impl PyDictConfig {
         value: &Bound<'_, PyAny>,
     ) -> PyResult<()> {
         let (tree, id) = self.at(py)?;
-        let value = to_input(value)?;
+        let value = to_input_with(value, allows_objects(py, &tree, id)?)?;
         let (name, typed) = key_of(key)?;
         write(py, &tree, |cfg| match typed {
             Some(typed) => cfg.set_typed_key_input(id, typed, &value),
@@ -74,16 +74,16 @@ impl PyDictConfig {
 #[pymethods]
 impl PyDictConfig {
     #[new]
-    #[pyo3(signature = (content=None))]
+    #[pyo3(signature = (content=None, *, ref_type=None, element_type=None, is_optional=true, flags=None))]
     fn new(
         py: Python<'_>,
         content: Option<&Bound<'_, PyAny>>,
+        ref_type: Option<&Bound<'_, PyAny>>,
+        element_type: Option<&Bound<'_, PyAny>>,
+        is_optional: bool,
+        flags: Option<HashMap<String, bool>>,
     ) -> PyResult<PyClassInitializer<Self>> {
-        let value = match content {
-            Some(content) => to_input(content)?,
-            None => Input::Value(ConfigValue::Dict(ConfigDict::new())),
-        };
-        let cfg = Config::from_input(&TypeSpec::any(), &value).map_err(to_py_err)?;
+        let cfg = construct(py, content, ref_type, element_type, is_optional, flags, false)?;
         let id = cfg.root();
         if !cfg.is_dict(id) {
             return Err(super::ValidationError::new_err(
@@ -362,6 +362,12 @@ impl PyDictConfig {
             })?;
         }
         Ok(())
+    }
+
+    /// `merge_with` under the name OmegaConf uses internally.
+    #[pyo3(signature = (*others))]
+    fn _merge_with(&self, py: Python<'_>, others: &Bound<'_, PyTuple>) -> PyResult<()> {
+        self.merge_with(py, others)
     }
 
     /// The items, of all keys or of `keys`. Without `resolve` a value is given as it

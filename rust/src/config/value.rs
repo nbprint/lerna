@@ -1,8 +1,40 @@
 // Copyright (c) Facebook, Inc. and its affiliates. All Rights Reserved
 //! Configuration value types for Hydra config loading
 
+use std::any::Any;
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::Arc;
+
+/// A value that a config stores without looking inside it, such as a Python object.
+/// Two of them are equal when they are the same value.
+#[derive(Clone)]
+pub struct Opaque {
+    /// The name of the type of the value, for messages.
+    pub type_name: Arc<str>,
+    pub value: Arc<dyn Any + Send + Sync>,
+}
+
+impl Opaque {
+    pub fn new(type_name: &str, value: impl Any + Send + Sync) -> Self {
+        Self {
+            type_name: type_name.into(),
+            value: Arc::new(value),
+        }
+    }
+}
+
+impl fmt::Debug for Opaque {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "<{} object>", self.type_name)
+    }
+}
+
+impl PartialEq for Opaque {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.value, &other.value)
+    }
+}
 
 /// A configuration value that can be any of the supported types
 #[derive(Clone, Debug, PartialEq)]
@@ -21,6 +53,8 @@ pub enum ConfigValue {
     List(Vec<ConfigValue>),
     /// Dictionary/Map of values
     Dict(ConfigDict),
+    /// A value stored as it is, which only a node with the `allow_objects` flag accepts
+    Object(Opaque),
     /// Interpolation string (e.g., "${foo.bar}")
     Interpolation(String),
     /// Missing value marker
@@ -182,12 +216,14 @@ impl fmt::Display for ConfigValue {
             }
             ConfigValue::Dict(d) => write!(f, "{:?}", d),
             ConfigValue::Missing => write!(f, "???"),
+            ConfigValue::Object(object) => write!(f, "{object:?}"),
         }
     }
 }
 
-/// A dictionary of configuration values
-#[derive(Clone, Debug, Default, PartialEq)]
+/// A dictionary of configuration values. Two of them are equal when they have the
+/// same keys with equal values, in any order.
+#[derive(Clone, Debug, Default)]
 pub struct ConfigDict {
     /// The underlying storage - maintains insertion order
     entries: Vec<(String, ConfigValue)>,
@@ -195,6 +231,17 @@ pub struct ConfigDict {
     index: HashMap<String, usize>,
     /// Original key for entries whose key is not a string (int, float or bool)
     typed_keys: HashMap<String, ConfigValue>,
+}
+
+impl PartialEq for ConfigDict {
+    fn eq(&self, other: &Self) -> bool {
+        self.entries.len() == other.entries.len()
+            && self.typed_keys == other.typed_keys
+            && self
+                .entries
+                .iter()
+                .all(|(key, value)| other.get(key) == Some(value))
+    }
 }
 
 impl ConfigDict {

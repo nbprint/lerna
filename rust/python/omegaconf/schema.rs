@@ -18,7 +18,7 @@ use lerna::omegaconf::{
     Type, TypeSpec,
 };
 
-use super::{is_vanilla_container, key_of, read, to_value, view_of, ValidationError};
+use super::{is_vanilla_container, key_of, read, to_value, to_value_with, view_of, ValidationError};
 
 #[derive(Default)]
 struct Registry {
@@ -171,6 +171,37 @@ fn type_spec(hint: &Bound<'_, PyAny>) -> PyResult<TypeSpec> {
     })
 }
 
+/// The type of the root of a config created with `ref_type`, `element_type` and
+/// `is_optional`, for a dict or a list.
+pub(crate) fn root_spec(
+    py: Python<'_>,
+    ref_type: Option<&Bound<'_, PyAny>>,
+    element_type: Option<&Bound<'_, PyAny>>,
+    is_optional: bool,
+    list: bool,
+) -> PyResult<TypeSpec> {
+    let described = |tp: &Bound<'_, PyAny>| {
+        type_spec(&helper(py)?.call_method1("hint", (tp,)).map_err(invalid)?)
+    };
+    let container = |element: TypeSpec| {
+        let element = Box::new(element);
+        TypeSpec::required(if list {
+            Type::List(element)
+        } else {
+            Type::Dict(element)
+        })
+    };
+    let mut spec = match ref_type.map(described).transpose()? {
+        Some(spec) if !matches!(spec.ty, Type::Any) => spec,
+        _ => container(match element_type {
+            Some(element) => described(element)?,
+            None => TypeSpec::any(),
+        }),
+    };
+    spec.optional = is_optional;
+    Ok(spec)
+}
+
 /// The value of each field of a class or an instance.
 fn field_values(obj: &Bound<'_, PyAny>) -> PyResult<Vec<(String, Input)>> {
     let values: Vec<(String, Bound<'_, PyAny>)> = helper(obj.py())?
@@ -185,6 +216,11 @@ fn field_values(obj: &Bound<'_, PyAny>) -> PyResult<Vec<(String, Input)>> {
 /// Convert a Python object to a value for a config, keeping dataclasses, attrs classes
 /// and enum members as what they are.
 pub(crate) fn to_input(obj: &Bound<'_, PyAny>) -> PyResult<Input> {
+    to_input_with(obj, false)
+}
+
+/// [`to_input`] that, with `objects`, keeps a value of an unsupported type as it is.
+pub(crate) fn to_input_with(obj: &Bound<'_, PyAny>, objects: bool) -> PyResult<Input> {
     let py = obj.py();
     if obj.is_none()
         || obj.is_exact_instance_of::<PyBool>()
@@ -201,14 +237,14 @@ pub(crate) fn to_input(obj: &Bound<'_, PyAny>) -> PyResult<Input> {
                 (name, None) => ConfigValue::String(name),
                 (_, Some(typed)) => typed,
             };
-            items.push((key, to_input(&value)?));
+            items.push((key, to_input_with(&value, objects)?));
         }
         return Ok(Input::Dict(items));
     }
     if obj.is_instance_of::<PyList>() || obj.is_instance_of::<PyTuple>() {
         let mut items = Vec::new();
         for item in obj.try_iter()? {
-            items.push(to_input(&item?)?);
+            items.push(to_input_with(&item?, objects)?);
         }
         return Ok(Input::List(items));
     }
@@ -221,7 +257,7 @@ pub(crate) fn to_input(obj: &Bound<'_, PyAny>) -> PyResult<Input> {
             .import("omegaconf")?
             .getattr("OmegaConf")?
             .call_method1("to_container", (obj,))?;
-        return to_input(&plain);
+        return to_input_with(&plain, objects);
     }
     if is_enum_member(obj)? {
         let name: String = obj.getattr("name")?.extract()?;
@@ -238,7 +274,7 @@ pub(crate) fn to_input(obj: &Bound<'_, PyAny>) -> PyResult<Input> {
     if let Ok(path) = obj.call_method0("__fspath__") {
         return Ok(Input::Value(to_value(&path)?));
     }
-    Ok(Input::Value(to_value(obj)?))
+    Ok(Input::Value(to_value_with(obj, objects)?))
 }
 
 /// The Python class a struct was described from.

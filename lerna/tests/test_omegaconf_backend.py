@@ -146,3 +146,28 @@ def _any_node(api: Any) -> list:
 
 def test_any_node() -> None:
     assert _any_node(rust_omegaconf) == _any_node(omegaconf)
+
+
+@pytest.mark.parametrize("backend", ["python", "rust"])
+def test_helpers_that_edit_a_config_in_place(backend: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    from lerna._internal import omegaconf_compat
+
+    api: Any = omegaconf if backend == "python" else rust_omegaconf
+    monkeypatch.setattr(omegaconf_compat, "BACKEND", backend)
+    cfg = api.OmegaConf.create({"a": {"b": 1}, "items": [1, 2, 3]})
+
+    omegaconf_compat._config_attributes(cfg)["kept"] = 1
+    assert omegaconf_compat._config_attributes(cfg)["kept"] == 1
+
+    node = api.AnyNode("x")
+    node._set_parent(cfg.a)
+    node._set_key("b")
+    omegaconf_compat._put_node(cfg.a, "b", node)
+    assert cfg.a.b == "x"
+
+    nodes = [api.AnyNode(7), api.AnyNode(8)]
+    for index, item in enumerate(nodes):
+        item._set_parent(cfg["items"])
+        item._set_key(index)
+    omegaconf_compat._put_nodes(cfg["items"], nodes)
+    assert cfg["items"] == [7, 8]

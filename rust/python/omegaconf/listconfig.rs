@@ -1,18 +1,20 @@
 // Copyright (c) Lerna Contributors. All Rights Reserved
 //! PyListConfig - Python bindings for a list node of a config
 
+use std::collections::HashMap;
+
 use pyo3::exceptions::{PyIndexError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyIterator, PyList, PyTuple};
 
-use lerna::config::ConfigValue;
-use lerna::omegaconf::{Config, Input, ListMergeMode, NodeId, TypeSpec};
+use lerna::omegaconf::{ListMergeMode, NodeId};
 
 use super::copy::{deep_copy, reduce};
 use super::node::raw_item;
-use super::omegaconf::{to_config, PyOmegaConf};
+use super::omegaconf::{construct, to_config, PyOmegaConf};
 use super::{
-    equals, locate, read, resolved_to_py, schema::to_input, to_py_err, write,
+    allows_objects, equals, locate, read, resolved_to_py,
+    schema::to_input_with, to_py_err, write,
     MissingMandatoryValue, PyContainer, PyTree,
 };
 
@@ -58,16 +60,16 @@ impl PyListConfig {
 #[pymethods]
 impl PyListConfig {
     #[new]
-    #[pyo3(signature = (content=None))]
+    #[pyo3(signature = (content=None, *, ref_type=None, element_type=None, is_optional=true, flags=None))]
     fn new(
         py: Python<'_>,
         content: Option<&Bound<'_, PyAny>>,
+        ref_type: Option<&Bound<'_, PyAny>>,
+        element_type: Option<&Bound<'_, PyAny>>,
+        is_optional: bool,
+        flags: Option<HashMap<String, bool>>,
     ) -> PyResult<PyClassInitializer<Self>> {
-        let value = match content {
-            Some(content) => to_input(content)?,
-            None => Input::Value(ConfigValue::List(Vec::new())),
-        };
-        let cfg = Config::from_input(&TypeSpec::any(), &value).map_err(to_py_err)?;
+        let cfg = construct(py, content, ref_type, element_type, is_optional, flags, true)?;
         let id = cfg.root();
         if !cfg.is_list(id) {
             return Err(super::ValidationError::new_err(
@@ -90,7 +92,7 @@ impl PyListConfig {
     fn __setitem__(&self, py: Python<'_>, index: isize, value: &Bound<'_, PyAny>) -> PyResult<()> {
         let (tree, id) = self.at(py)?;
         let position = self.position(py, index)?;
-        let value = to_input(value)?;
+        let value = to_input_with(value, allows_objects(py, &tree, id)?)?;
         write(py, &tree, |cfg| {
             cfg.set_input(id, &position, &value)
         })
@@ -114,7 +116,7 @@ impl PyListConfig {
 
     fn append(&self, py: Python<'_>, value: &Bound<'_, PyAny>) -> PyResult<()> {
         let (tree, id) = self.at(py)?;
-        let value = to_input(value)?;
+        let value = to_input_with(value, allows_objects(py, &tree, id)?)?;
         write(py, &tree, |cfg| {
             cfg.insert_input(id, cfg.len(id), &value)
         })
@@ -123,7 +125,7 @@ impl PyListConfig {
     /// Insert before `index`, as `list.insert` does.
     fn insert(&self, py: Python<'_>, index: isize, value: &Bound<'_, PyAny>) -> PyResult<()> {
         let (tree, id) = self.at(py)?;
-        let value = to_input(value)?;
+        let value = to_input_with(value, allows_objects(py, &tree, id)?)?;
         write(py, &tree, |cfg| {
             let len = cfg.len(id) as isize;
             let position = if index < 0 {
@@ -290,6 +292,12 @@ impl PyListConfig {
             })?;
         }
         Ok(())
+    }
+
+    /// `merge_with` under the name OmegaConf uses internally.
+    #[pyo3(signature = (*others))]
+    fn _merge_with(&self, py: Python<'_>, others: &Bound<'_, PyTuple>) -> PyResult<()> {
+        self.merge_with(py, others)
     }
 
     /// A new list config with the items of this one followed by those of `other`.

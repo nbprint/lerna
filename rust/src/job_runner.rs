@@ -166,6 +166,7 @@ fn config_value_to_yaml(value: &ConfigValue, indent: usize) -> String {
             format!("'{}'", s)
         }
         ConfigValue::Missing => "???".to_string(),
+        ConfigValue::Object(object) => format!("{object:?}"),
         ConfigValue::List(items) => {
             if items.is_empty() {
                 "[]".to_string()
