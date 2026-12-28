@@ -12,11 +12,9 @@ _HAS_MISSING_LITERALS = inspect.signature(OmegaConf.is_missing).parameters["key"
 
 # OmegaConf 2.4 reworked register_resolver() and deprecated register_new_resolver().
 # In 2.2/2.3 register_resolver() is the deprecated legacy API.
-# The Rust implementation has register_new_resolver() only.
-_legacy_register_resolver = getattr(OmegaConf, "register_resolver", None)
 _register_resolver: Callable[..., None] = (
-    _legacy_register_resolver
-    if _legacy_register_resolver is not None and "annotation_validation" in inspect.signature(_legacy_register_resolver).parameters
+    OmegaConf.register_resolver
+    if "annotation_validation" in inspect.signature(OmegaConf.register_resolver).parameters
     else OmegaConf.register_new_resolver
 )
 

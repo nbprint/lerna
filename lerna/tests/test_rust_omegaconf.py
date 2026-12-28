@@ -818,6 +818,9 @@ NODE_CONFIG = {
 }
 
 
+SELECT_CONFIG = {"x": 1, "a": {"b": "${x}", "m": "???", "l": [1, {"k": "${x}"}], "bad": "${nope}", "n": None, "to_l": "${a.l}"}, "s": "str"}
+
+
 class StrKey(str, enum.Enum):
     B = "b"
 
@@ -902,7 +905,32 @@ def _node_cases() -> list:
             inside = cfg._get_flag("readonly"), cfg._get_flag("struct")
         return same, inside, cfg._get_flag("readonly"), cfg._get_flag("struct")
 
+    def select_impl(key: str, throw_on_missing: bool, throw_on_resolution_failure: bool) -> Any:
+        def run(api: Any) -> Any:
+            cfg = api.OmegaConf.create(SELECT_CONFIG)
+            return cfg._select_impl(key, throw_on_missing=throw_on_missing, throw_on_resolution_failure=throw_on_resolution_failure)
+
+        return run
+
+    def select(key: str, **options: Any) -> Any:
+        return lambda api: api.OmegaConf.select(api.OmegaConf.create(SELECT_CONFIG), key, **options)
+
+    selections = {
+        f"select_impl[{key}-{throw_on_missing}-{throw_on_resolution_failure}]": select_impl(key, throw_on_missing, throw_on_resolution_failure)
+        for key in ["", "x", "a.b", "a.m", "a.zz", "zz.b", "a.l[0]", "a.l.1.k", "a.l[9]", "a.l.x", "s.b", "a.bad", "a.bad.c", "a.n.b", "a.to_l[1].k"]
+        for throw_on_missing in (False, True)
+        for throw_on_resolution_failure in (False, True)
+    }
+    selections.update(
+        {
+            f"select[{key}-{index}]": select(key, **options)
+            for key in ["a.bad", "a.b", "a.zz", "a.m", "a.bad.c"]
+            for index, options in enumerate([{}, {"throw_on_resolution_failure": False}, {"throw_on_resolution_failure": False, "default": 7}])
+        }
+    )
+
     cases = {
+        **selections,
         "leaf_value": on(["a"], lambda oc, cfg, node: node._get_node("b")._value()),
         "leaf_state": on(
             ["a"],
@@ -1057,11 +1085,8 @@ class TestNodeApi:
         try:
             return TestNodeApi.plain(case(api))
         except Exception as error:  # noqa: BLE001
-            # omegaconf derives its key and type errors from the builtin ones raised here.
-            for base in (AttributeError, KeyError, IndexError, TypeError, ValueError):
-                if isinstance(error, base):
-                    return base
-            return type(error).__name__
+            # omegaconf raises ConfigKeyError where the Rust classes raise KeyError, and so on.
+            return type(error).__name__.removeprefix("Config")
 
     @pytest.mark.parametrize("case", _node_cases())
     def test_same_as_omegaconf(self, case: Any) -> None:
@@ -1096,6 +1121,10 @@ class TestNodeApi:
         loaded = pickle.loads(pickle.dumps(cfg, protocol=protocol))
         assert loaded == cfg
         assert OmegaConf.get_type(loaded.u) is User
+
+    def test_register_resolver_has_the_omegaconf_2_4_signature(self) -> None:
+        OmegaConf.register_resolver("lerna_test_double", lambda value: value * 2, replace=True, annotation_validation="off")
+        assert OmegaConf.create({"v": "${lerna_test_double:2}"}).v == 4
 
     def test_set_object_type(self) -> None:
         cfg = OmegaConf.create({"u": {"name": "n", "age": 1, "color": "RED"}})
