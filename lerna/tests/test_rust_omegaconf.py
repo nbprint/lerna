@@ -8,6 +8,7 @@ Tests are adapted from omry/omegaconf test suite.
 import copy
 import enum
 import inspect
+import io
 import pathlib
 import pickle
 import sys
@@ -1278,6 +1279,56 @@ class TestRawNodes:
         cfg._merge_with({"b": 2})
         cfg["items"]._merge_with([3, 4])
         assert cfg == {"a": 1, "b": 2, "items": [3, 4]}
+
+
+def _constructor_cases() -> list:
+    def saved(oc: Any, obj: Any) -> str:
+        out = io.StringIO()
+        oc.OmegaConf.save(obj, out)
+        return out.getvalue()
+
+    def flag_on_value_node(oc: Any) -> Any:
+        cfg = oc.OmegaConf.create({"a": {"b": 1}})
+        node = cfg.a._get_node("b")
+        oc.OmegaConf.set_readonly(node, True)
+        return oc.OmegaConf.is_readonly(node), oc.OmegaConf.is_readonly(cfg.a), node._get_flag("readonly")
+
+    def described(cfg: Any) -> Any:
+        return cfg._is_none(), cfg._is_missing(), cfg._metadata.ref_type is User, cfg._metadata.optional
+
+    cases = {
+        "none_of_a_class": lambda oc: described(oc.DictConfig(None, ref_type=User)),
+        "missing_of_a_class": lambda oc: described(oc.DictConfig("???", ref_type=User)),
+        "none_with_flags": lambda oc: oc.DictConfig(None, ref_type=User, flags={"allow_objects": True})._get_flag("allow_objects"),
+        "instance_of_the_class": lambda oc: oc.DictConfig(User(name="t"), ref_type=User),
+        "dict_for_the_class": lambda oc: oc.DictConfig({"name": "t"}, ref_type=User),
+        "wrong_field_type": lambda oc: oc.DictConfig({"age": "x"}, ref_type=User),
+        "none_when_not_optional": lambda oc: oc.DictConfig(None, ref_type=User, is_optional=False),
+        "dict_element_type": lambda oc: oc.DictConfig({"a": "1"}, element_type=int),
+        "dict_element_type_mismatch": lambda oc: oc.DictConfig({"a": "x"}, element_type=int),
+        "ref_type_any": lambda oc: oc.DictConfig({"a": 1}, ref_type=Any),
+        "list_element_type": lambda oc: oc.ListConfig(["1", 2], element_type=int),
+        "list_element_type_mismatch": lambda oc: oc.ListConfig(["x"], element_type=int),
+        "none_list": lambda oc: oc.ListConfig(None, element_type=int)._is_none(),
+        "dict_flags": lambda oc: oc.DictConfig({"a": 1}, flags={"readonly": True})._get_flag("readonly"),
+        "to_yaml_of_a_dict": lambda oc: oc.OmegaConf.to_yaml({"a": [1, {"b": "x"}]}),
+        "to_yaml_of_a_list": lambda oc: oc.OmegaConf.to_yaml([1, 2]),
+        "to_yaml_of_a_class": lambda oc: oc.OmegaConf.to_yaml(User),
+        "save_a_dict": lambda oc: saved(oc, {"x": {"y": True}}),
+        "save_an_instance": lambda oc: saved(oc, User(name="t")),
+        "flag_on_value_node": flag_on_value_node,
+    }
+    return [pytest.param(case, id=name) for name, case in cases.items()]
+
+
+class TestConstructors:
+    """DictConfig and ListConfig created with a type, and functions that take a plain dict."""
+
+    @pytest.mark.parametrize("case", _constructor_cases())
+    def test_same_as_omegaconf(self, case: Any) -> None:
+        import omegaconf
+
+        assert TestNodeApi.outcome(case, rust_omegaconf) == TestNodeApi.outcome(case, omegaconf)
 
 
 class TestNodeApi:

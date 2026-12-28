@@ -10,14 +10,15 @@ use pyo3::types::{PyDict, PyList, PySet, PyString, PyTuple, PyType};
 
 use lerna::config::{ConfigDict, ConfigValue};
 use lerna::omegaconf::{
-    clear_resolver, clear_resolvers, has_resolver, register_resolver, Config, ErrorKind,
+    clear_resolver, clear_resolvers, has_resolver, register_resolver, Config, ErrorKind, Input,
     ListMergeMode, NodeId, ObjectType, OmegaConfError, Resolved, ResolverContext, TypeSpec,
 };
 
 use super::node::any_view;
 use super::schema::{self, to_input, to_input_with};
 use super::{
-    active_tree, key_of, leaf_to_py, new_config, node_view, opaque, read, resolved_to_py,
+    active_tree, key_of, leaf_to_py, new_config, node_of, node_view, opaque, read,
+    resolved_to_py,
     to_py_err, to_value, to_value_with, view_of,
     write, MissingMandatoryValue, PyDictConfig, PyListConfig, PyTree,
 };
@@ -107,6 +108,37 @@ pub(crate) fn to_config(obj: &Bound<'_, PyAny>) -> PyResult<Config> {
         }
     }
     Config::from_input(&TypeSpec::any(), &to_input(obj)?).map_err(to_py_err)
+}
+
+/// The config of a `DictConfig(...)` or `ListConfig(...)` call. With a type, the
+/// content can be `None` or `???`. Without content the config is empty.
+pub(crate) fn construct(
+    py: Python<'_>,
+    content: Option<&Bound<'_, PyAny>>,
+    ref_type: Option<&Bound<'_, PyAny>>,
+    element_type: Option<&Bound<'_, PyAny>>,
+    is_optional: bool,
+    flags: Option<HashMap<String, bool>>,
+    list: bool,
+) -> PyResult<Config> {
+    let flags = flags.unwrap_or_default();
+    let typed = ref_type.is_some() || element_type.is_some();
+    let value = match content {
+        Some(content) => to_input_with(content, flags.get("allow_objects") == Some(&true))?,
+        None if typed => Input::Value(ConfigValue::Null),
+        None if list => Input::Value(ConfigValue::List(Vec::new())),
+        None => Input::Value(ConfigValue::Dict(ConfigDict::new())),
+    };
+    let spec = if typed {
+        schema::root_spec(py, ref_type, element_type, is_optional, list)?
+    } else {
+        TypeSpec::any()
+    };
+    let mut cfg = Config::from_input(&spec, &value).map_err(to_py_err)?;
+    for (name, value) in flags {
+        cfg.set_flag(cfg.root(), &name, Some(value));
+    }
+    Ok(cfg)
 }
 
 /// How `to_container` returns the instances of structured configs.
@@ -556,7 +588,8 @@ impl PyOmegaConf {
         read(py, &tree, |cfg| node_to_py(py, &tree, cfg, id, &mode))
     }
 
-    /// Dump a config as YAML.
+    /// Dump a config as YAML. A dict, a list or a structured config is made a config
+    /// first.
     #[staticmethod]
     #[pyo3(signature = (cfg, *, resolve=false, sort_keys=false))]
     fn to_yaml(
@@ -565,6 +598,13 @@ impl PyOmegaConf {
         resolve: bool,
         sort_keys: bool,
     ) -> PyResult<String> {
+        let created;
+        let cfg = if Self::is_config(cfg) {
+            cfg
+        } else {
+            created = Self::create(py, Some(cfg), None, None)?;
+            created.bind(py)
+        };
         let (tree, id) = view_of(cfg)?;
         read(py, &tree, |cfg| {
             cfg.to_yaml(id, resolve, sort_keys).map_err(to_py_err)
@@ -822,7 +862,7 @@ fn item_name(cfg: &Bound<'_, PyAny>, key: &Bound<'_, PyAny>) -> PyResult<String>
 }
 
 fn get_flag(py: Python<'_>, cfg: &Bound<'_, PyAny>, name: &str) -> PyResult<Option<bool>> {
-    let (tree, id) = view_of(cfg)?;
+    let (tree, id) = node_of(cfg)?;
     read(py, &tree, |cfg| Ok(cfg.get_flag(id, name)))
 }
 
@@ -832,7 +872,7 @@ fn set_flag(
     name: &str,
     value: Option<bool>,
 ) -> PyResult<()> {
-    let (tree, id) = view_of(cfg)?;
+    let (tree, id) = node_of(cfg)?;
     write(py, &tree, |cfg| {
         cfg.set_flag(id, name, value);
         Ok(())

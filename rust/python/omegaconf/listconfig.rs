@@ -1,19 +1,20 @@
 // Copyright (c) Lerna Contributors. All Rights Reserved
 //! PyListConfig - Python bindings for a list node of a config
 
+use std::collections::HashMap;
+
 use pyo3::exceptions::{PyIndexError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyIterator, PyList, PyTuple};
 
-use lerna::config::ConfigValue;
-use lerna::omegaconf::{Config, Input, ListMergeMode, NodeId, TypeSpec};
+use lerna::omegaconf::{ListMergeMode, NodeId};
 
 use super::copy::{deep_copy, reduce};
 use super::node::raw_item;
-use super::omegaconf::{to_config, PyOmegaConf};
+use super::omegaconf::{construct, to_config, PyOmegaConf};
 use super::{
     allows_objects, equals, locate, read, resolved_to_py,
-    schema::{to_input, to_input_with}, to_py_err, write,
+    schema::to_input_with, to_py_err, write,
     MissingMandatoryValue, PyContainer, PyTree,
 };
 
@@ -59,16 +60,16 @@ impl PyListConfig {
 #[pymethods]
 impl PyListConfig {
     #[new]
-    #[pyo3(signature = (content=None))]
+    #[pyo3(signature = (content=None, *, ref_type=None, element_type=None, is_optional=true, flags=None))]
     fn new(
         py: Python<'_>,
         content: Option<&Bound<'_, PyAny>>,
+        ref_type: Option<&Bound<'_, PyAny>>,
+        element_type: Option<&Bound<'_, PyAny>>,
+        is_optional: bool,
+        flags: Option<HashMap<String, bool>>,
     ) -> PyResult<PyClassInitializer<Self>> {
-        let value = match content {
-            Some(content) => to_input(content)?,
-            None => Input::Value(ConfigValue::List(Vec::new())),
-        };
-        let cfg = Config::from_input(&TypeSpec::any(), &value).map_err(to_py_err)?;
+        let cfg = construct(py, content, ref_type, element_type, is_optional, flags, true)?;
         let id = cfg.root();
         if !cfg.is_list(id) {
             return Err(super::ValidationError::new_err(
