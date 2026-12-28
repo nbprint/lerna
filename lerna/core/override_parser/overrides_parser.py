@@ -10,6 +10,7 @@ Note: The `functions` parameter is kept for backward compatibility but is
 not used - the Rust parser has built-in functions (choice, range, sort, etc.).
 """
 
+import functools
 import sys
 from typing import Any
 
@@ -39,6 +40,12 @@ try:
 except ImportError:
     print("Error: Rust parser extension not found. Please build the Rust extension with 'maturin build --release'.")
     sys.exit(1)
+
+
+def _parse_error(error: Exception) -> HydraException:
+    message = str(error)
+    # The error of a function says where it comes from
+    return HydraException(message if "Error while evaluating '" in message else f"Parse error: {message}")
 
 
 class OverridesParser:
@@ -76,12 +83,8 @@ class OverridesParser:
     ):
         self.config_loader = config_loader
         self.searchpath = searchpath
-        self._functions = functions
-        # Pass functions to Rust parser if provided
-        if functions is not None:
-            self._rust_parser = _rs.OverrideParser(functions)
-        else:
-            self._rust_parser = _rs.OverrideParser()
+        self._functions = functions if functions is not None else _default_functions()
+        self._rust_parser = _rs.OverrideParser(self._functions)
 
     def _parse_with_rust(self, s: str) -> Override:
         """Parse using Rust parser and convert to Python Override."""
@@ -98,14 +101,14 @@ class OverridesParser:
             try:
                 return self._parse_with_rust(s)
             except Exception as e:
-                raise HydraException(f"Parse error: {e}") from e
+                raise _parse_error(e) from e
         elif rule_name in ("listContainer", "dictContainer"):
             # These rules should preserve QuotedString objects
             wrapped = f"_tmp_key_={s}"
             try:
                 override = self._parse_with_rust(wrapped)
             except Exception as e:
-                raise HydraException(f"Parse error: {e}") from e
+                raise _parse_error(e) from e
             return override._value
         elif rule_name in ("function", "value", "element", "simpleChoiceSweep"):
             # Wrap input as an override value and extract the result
@@ -113,22 +116,7 @@ class OverridesParser:
             try:
                 override = self._parse_with_rust(wrapped)
             except Exception as e:
-                # Convert specific evaluation errors to HydraException
-                err_msg = str(e)
-                if (
-                    "Error while evaluating" in err_msg
-                    or "OverflowError while evaluating" in err_msg
-                    or "ValueError while evaluating" in err_msg
-                    or "TypeError while evaluating" in err_msg
-                ):
-                    # Extract the actual error message from the parse error
-                    import re
-
-                    match = re.search(r"((?:OverflowError|ValueError|TypeError|Error) while evaluating.*)", err_msg)
-                    if match:
-                        raise HydraException(match.group(1)) from None
-                # Re-raise with cleaner message
-                raise HydraException(f"Parse error: {e}") from e
+                raise _parse_error(e) from e
             # For extend_list, wrap the values back in ListExtensionOverrideValue
             # since parse_rule("value") should return the function result, not the unwrapped value
             if override.type == OverrideType.EXTEND_LIST:
@@ -144,7 +132,7 @@ class OverridesParser:
             try:
                 override = self._parse_with_rust(wrapped)
             except Exception as e:
-                raise HydraException(f"Parse error: {e}") from e
+                raise _parse_error(e) from e
             # Access the raw value to preserve QuotedString
             return override._value
         elif rule_name == "key":
@@ -187,6 +175,11 @@ class OverridesParser:
         return ret
 
 
+@functools.cache
+def _default_functions() -> Functions:
+    return create_functions()
+
+
 def create_functions() -> Functions:
     """
     Create a Functions registry with built-in grammar functions.
@@ -198,45 +191,23 @@ def create_functions() -> Functions:
     from lerna._internal.grammar import grammar_functions
 
     functions = Functions()
-    # casts - marked as builtin so they don't count as user overrides
-    functions.register(name="int", func=grammar_functions.cast_int, _builtin=True)
-    functions.register(name="str", func=grammar_functions.cast_str, _builtin=True)
-    functions.register(name="bool", func=grammar_functions.cast_bool, _builtin=True)
-    functions.register(name="float", func=grammar_functions.cast_float, _builtin=True)
-    functions.register(name="json_str", func=grammar_functions.cast_json_str, _builtin=True)
+    # casts
+    functions.register(name="int", func=grammar_functions.cast_int)
+    functions.register(name="str", func=grammar_functions.cast_str)
+    functions.register(name="bool", func=grammar_functions.cast_bool)
+    functions.register(name="float", func=grammar_functions.cast_float)
+    functions.register(name="json_str", func=grammar_functions.cast_json_str)
     # sweeps
-    functions.register(name="choice", func=grammar_functions.choice, _builtin=True)
-    functions.register(name="range", func=grammar_functions.range, _builtin=True)
-    functions.register(name="interval", func=grammar_functions.interval, _builtin=True)
+    functions.register(name="choice", func=grammar_functions.choice)
+    functions.register(name="range", func=grammar_functions.range)
+    functions.register(name="interval", func=grammar_functions.interval)
     # misc
-    functions.register(name="tag", func=grammar_functions.tag, _builtin=True)
-    functions.register(name="sort", func=grammar_functions.sort, _builtin=True)
-    functions.register(name="shuffle", func=grammar_functions.shuffle, _builtin=True)
-    functions.register(name="glob", func=grammar_functions.glob, _builtin=True)
-    functions.register(name="extend_list", func=grammar_functions.extend_list, _builtin=True)
+    functions.register(name="tag", func=grammar_functions.tag)
+    functions.register(name="sort", func=grammar_functions.sort)
+    functions.register(name="shuffle", func=grammar_functions.shuffle)
+    functions.register(name="glob", func=grammar_functions.glob)
+    functions.register(name="extend_list", func=grammar_functions.extend_list)
     return functions
-
-
-def _convert_dict_key(key: str) -> Any:
-    """Convert dict key string to appropriate Python type."""
-    key_lower = key.lower()
-    if key_lower == "null":
-        return None
-    if key_lower == "true":
-        return True
-    if key_lower == "false":
-        return False
-    # Try integer
-    try:
-        return int(key)
-    except ValueError:
-        pass
-    # Try float
-    try:
-        return float(key)
-    except ValueError:
-        pass
-    return key
 
 
 def _convert_rust_value(value: Any) -> Any:
@@ -253,7 +224,7 @@ def _convert_rust_value(value: Any) -> Any:
     elif isinstance(value, list):
         return [_convert_rust_value(item) for item in value]
     elif isinstance(value, dict):
-        return {_convert_dict_key(k): _convert_rust_value(v) for k, v in value.items()}
+        return {k: _convert_rust_value(v) for k, v in value.items()}
     else:
         return value
 
@@ -309,10 +280,7 @@ def _rust_dict_to_override(
     }
 
     # For DEL overrides without value, value_type should be None
-    if data["value"] is None:
-        value_type: ValueType | None = None
-    else:
-        value_type = value_type_map.get(data["value_type"])
+    value_type: ValueType | None = value_type_map.get(data["value_type"])
 
     # Convert value - first convert any Rust types to Python types
     raw_value = _convert_rust_value(data["value"])
@@ -322,24 +290,33 @@ def _rust_dict_to_override(
     list_index: int | None = None
     list_end_index: int | None = None
 
-    if raw_value is None:
-        value: Any = None
+    value: Any
+    if isinstance(raw_value, ChoiceSweep):
+        value = raw_value
+        value_type = ValueType.SIMPLE_CHOICE_SWEEP if value.simple_form else ValueType.CHOICE_SWEEP
+    elif isinstance(raw_value, RangeSweep):
+        value = raw_value
+        value_type = ValueType.RANGE_SWEEP
+    elif isinstance(raw_value, IntervalSweep):
+        value = raw_value
+        value_type = ValueType.INTERVAL_SWEEP
+    elif isinstance(raw_value, Glob):
+        value = raw_value
+        value_type = ValueType.GLOB_CHOICE_SWEEP
+    elif isinstance(raw_value, ListExtensionOverrideValue):
+        if override_type != OverrideType.CHANGE:
+            raise OverrideParseException(override=data.get("input_line", ""), message="Trying to use override symbols when extending a list")
+        value = raw_value.values
+        override_type = OverrideType.EXTEND_LIST
+        value_type = ValueType.ELEMENT
+        list_operation = ListOperationType.APPEND
     elif isinstance(raw_value, dict):
-        sweep_type = raw_value.get("type")
+        # Built-in functions of the Rust parser, which apply when `functions` does not define them
+        sweep_type = raw_value.get("type") if data["value_type"] != "ELEMENT" else None
         if sweep_type == "choice_sweep":
-            # Convert choice list items from Rust to Python types
-            # At the top level of choice, convert QuotedStrings to plain strings
-            # But keep QuotedStrings inside nested structures for correct serialization
-            choice_list = []
-            for item in raw_value.get("list", []):
-                converted_item = _convert_rust_value(item)
-                # Convert top-level QuotedStrings to plain strings
-                if isinstance(converted_item, QuotedString):
-                    converted_item = converted_item.text
-                choice_list.append(converted_item)
             value = ChoiceSweep(
                 tags=raw_value.get("tags", set()),
-                list=choice_list,
+                list=raw_value.get("list", []),
                 simple_form=raw_value.get("simple_form", False),
                 shuffle=raw_value.get("shuffle", False),
             )
@@ -380,8 +357,7 @@ def _rust_dict_to_override(
                 start=start,
                 end=end,
             )
-        elif sweep_type == "glob_choice_sweep" or raw_value.get("_type") == "glob":
-            # Handle both glob_choice_sweep type and _type:glob format
+        elif sweep_type == "glob_choice_sweep":
             value = Glob(
                 include=raw_value.get("include", []),
                 exclude=raw_value.get("exclude", []),

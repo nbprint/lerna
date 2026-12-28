@@ -162,8 +162,7 @@ def test_element(value: str, expected: Any) -> None:
             "sort(3,2,str(1))",
             raises(
                 HydraException,
-                # Rust parser shows evaluated values in error, not original expression
-                match=re.escape("TypeError while evaluating 'sort(3,2,1)': '<' not supported between instances of 'str' and 'int'"),
+                match=re.escape("TypeError while evaluating 'sort(3,2,str(1))': '<' not supported between instances of 'str' and 'int'"),
             ),
             id="sort(3,2,str(1))",
         ),
@@ -526,7 +525,7 @@ def test_interval_sweep(value: str, expected: Any) -> None:
         param(
             "override",
             "$foo/bar=foobar",
-            raises(HydraException, match=re.escape("Expected key")),
+            raises(HydraException, match=re.escape("Expected '=' after key")),
             id="error:dollar_in_group",
         ),
         param(
@@ -1868,7 +1867,6 @@ def test_cast_conversions(value: Any, expected_value: Any) -> None:
             "range(9007199254740992,9007199254740995)",
             [9007199254740992, 9007199254740993, 9007199254740994],
             id="large_ints",
-            marks=mark.xfail(strict=True, reason="The Rust parser stores range bounds as f64, which is inexact above 2**53"),
         ),
     ],
 )

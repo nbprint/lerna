@@ -1,6 +1,7 @@
 // Copyright (c) Facebook, Inc. and its affiliates. All Rights Reserved
 //! Override types for the configuration override system.
 
+use crate::config::value::Opaque;
 use std::collections::HashSet;
 
 /// Quote style for quoted strings
@@ -356,11 +357,15 @@ pub enum ParsedElement {
     Null,
     Bool(bool),
     Int(i64),
+    /// The digits of an integer outside 64 bits
+    BigInt(String),
     Float(f64),
     String(String),
     QuotedString(QuotedString),
     List(Vec<ParsedElement>),
     Dict(Vec<(String, ParsedElement)>),
+    /// The result of a user-defined function that is not one of the above
+    Object(Opaque),
 }
 
 impl ParsedElement {
@@ -391,6 +396,7 @@ impl ParsedElement {
         match self {
             ParsedElement::Float(f) => Some(*f),
             ParsedElement::Int(i) => Some(*i as f64),
+            ParsedElement::BigInt(digits) => digits.parse().ok(),
             _ => None,
         }
     }
