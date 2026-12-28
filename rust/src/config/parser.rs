@@ -4,7 +4,8 @@
 use std::fs;
 use std::path::Path;
 
-use crate::config::value::{ConfigDict, ConfigValue};
+use crate::config::value::ConfigValue;
+use crate::omegaconf::yaml;
 
 /// Error type for config loading
 #[derive(Debug, Clone)]
@@ -41,131 +42,11 @@ impl std::fmt::Display for ConfigLoadError {
 
 impl std::error::Error for ConfigLoadError {}
 
-/// Parse a YAML string into a ConfigValue
+/// Parse a YAML string into a ConfigValue, with the rules of `OmegaConf.load`
 pub fn parse_yaml(content: &str) -> Result<ConfigValue, ConfigLoadError> {
-    let normalized = normalize_legacy_bool_scalars(content);
-
-    // Use serde_yaml for parsing
-    let yaml: serde_yaml::Value = serde_yaml::from_str(&normalized)
-        .map_err(|e| ConfigLoadError::new(format!("YAML parse error: {}", e)))?;
-
-    Ok(yaml_to_config_value(&yaml))
-}
-
-fn normalize_legacy_bool_scalars(content: &str) -> String {
-    let mut normalized = String::with_capacity(content.len());
-
-    for line in content.split_inclusive('\n') {
-        normalized.push_str(&normalize_legacy_bool_line(line));
-    }
-
-    if !content.ends_with('\n') && !content.is_empty() {
-        // split_inclusive() already includes the final line when no trailing newline,
-        // so this branch intentionally does nothing.
-    }
-
-    normalized
-}
-
-fn normalize_legacy_bool_line(line: &str) -> String {
-    let (body, newline) = if let Some(stripped) = line.strip_suffix('\n') {
-        (stripped, "\n")
-    } else {
-        (line, "")
-    };
-
-    let comment_start = find_comment_start(body).unwrap_or(body.len());
-    let code = &body[..comment_start];
-    let comment = &body[comment_start..];
-
-    if let Some((start, end, replacement)) = find_legacy_bool_span(code) {
-        let mut out = String::with_capacity(line.len());
-        out.push_str(&code[..start]);
-        out.push_str(replacement);
-        out.push_str(&code[end..]);
-        out.push_str(comment);
-        out.push_str(newline);
-        return out;
-    }
-
-    let mut out = String::with_capacity(line.len());
-    out.push_str(code);
-    out.push_str(comment);
-    out.push_str(newline);
-    out
-}
-
-fn find_comment_start(line: &str) -> Option<usize> {
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut prev = '\0';
-
-    for (idx, ch) in line.char_indices() {
-        match ch {
-            '\'' if !in_double && prev != '\\' => in_single = !in_single,
-            '"' if !in_single && prev != '\\' => in_double = !in_double,
-            '#' if !in_single && !in_double => return Some(idx),
-            _ => {}
-        }
-        prev = ch;
-    }
-
-    None
-}
-
-fn find_legacy_bool_span(line: &str) -> Option<(usize, usize, &'static str)> {
-    if let Some(colon_idx) = find_unquoted_char(line, ':') {
-        let value = &line[colon_idx + 1..];
-        if let Some((start, end, replacement)) = find_trimmed_legacy_bool(value, colon_idx + 1) {
-            return Some((start, end, replacement));
-        }
-    }
-
-    let trimmed_start = line.trim_start();
-    let ws = line.len() - trimmed_start.len();
-    if let Some(after_dash) = trimmed_start.strip_prefix('-') {
-        let value = after_dash;
-        if let Some((start, end, replacement)) = find_trimmed_legacy_bool(value, ws + 1) {
-            return Some((start, end, replacement));
-        }
-    }
-
-    None
-}
-
-fn find_unquoted_char(line: &str, target: char) -> Option<usize> {
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut prev = '\0';
-
-    for (idx, ch) in line.char_indices() {
-        match ch {
-            '\'' if !in_double && prev != '\\' => in_single = !in_single,
-            '"' if !in_single && prev != '\\' => in_double = !in_double,
-            _ if ch == target && !in_single && !in_double => return Some(idx),
-            _ => {}
-        }
-        prev = ch;
-    }
-
-    None
-}
-
-fn find_trimmed_legacy_bool(
-    segment: &str,
-    base_offset: usize,
-) -> Option<(usize, usize, &'static str)> {
-    let leading = segment.len() - segment.trim_start().len();
-    let trimmed = segment.trim();
-    let replacement = match trimmed {
-        "True" => "true",
-        "False" => "false",
-        _ => return None,
-    };
-
-    let start = base_offset + leading;
-    let end = start + trimmed.len();
-    Some((start, end, replacement))
+    yaml::load(content)
+        .map(|value| value.unwrap_or(ConfigValue::Null))
+        .map_err(|e| ConfigLoadError::new(format!("YAML parse error: {}", e.message)))
 }
 
 /// Load a YAML file and parse it
@@ -184,49 +65,6 @@ pub fn load_yaml_file(path: &Path) -> Result<ConfigValue, ConfigLoadError> {
         e.path = Some(path_str);
         e
     })
-}
-
-/// Convert serde_yaml::Value to ConfigValue
-fn yaml_to_config_value(yaml: &serde_yaml::Value) -> ConfigValue {
-    match yaml {
-        serde_yaml::Value::Null => ConfigValue::Null,
-        serde_yaml::Value::Bool(b) => ConfigValue::Bool(*b),
-        serde_yaml::Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                ConfigValue::Int(i)
-            } else if let Some(f) = n.as_f64() {
-                ConfigValue::Float(f)
-            } else {
-                ConfigValue::Null
-            }
-        }
-        serde_yaml::Value::String(s) => {
-            // Handle special values
-            if s == "???" {
-                ConfigValue::Missing
-            } else if s.contains("${") && s.contains('}') {
-                ConfigValue::Interpolation(s.clone())
-            } else {
-                ConfigValue::String(s.clone())
-            }
-        }
-        serde_yaml::Value::Sequence(seq) => {
-            let values: Vec<ConfigValue> = seq.iter().map(yaml_to_config_value).collect();
-            ConfigValue::List(values)
-        }
-        serde_yaml::Value::Mapping(map) => {
-            let mut dict = ConfigDict::new();
-            for (key, value) in map {
-                if let Some(k) = key.as_str() {
-                    dict.insert(k.to_string(), yaml_to_config_value(value));
-                } else if key.is_bool() || key.is_number() {
-                    dict.insert_typed(yaml_to_config_value(key), yaml_to_config_value(value));
-                }
-            }
-            ConfigValue::Dict(dict)
-        }
-        serde_yaml::Value::Tagged(tagged) => yaml_to_config_value(&tagged.value),
-    }
 }
 
 /// Extract the defaults list from a config
@@ -309,44 +147,33 @@ ratio: 3.14
     }
 
     #[test]
-    fn test_parse_tagged_scalars() {
-        for (yaml, expected) in [
-            ("!custom null", ConfigValue::Null),
-            ("!custom true", ConfigValue::Bool(true)),
-            ("!custom 42", ConfigValue::Int(42)),
-            ("!custom 1.5", ConfigValue::Float(1.5)),
-            ("!custom hello", ConfigValue::String("hello".to_string())),
-            ("!custom ???", ConfigValue::Missing),
-            (
-                "!custom ${db.host}",
-                ConfigValue::Interpolation("${db.host}".to_string()),
-            ),
+    fn test_parse_yaml_11_scalars() {
+        let config = parse_yaml("a: off\nb: 017\nc: 1_000\nd: 1:30\ne: 'off'\n").unwrap();
+        let dict = config.as_dict().unwrap();
+
+        assert_eq!(dict.get("a").unwrap().as_bool(), Some(false));
+        assert_eq!(dict.get("b").unwrap().as_int(), Some(15));
+        assert_eq!(dict.get("c").unwrap().as_int(), Some(1000));
+        assert_eq!(dict.get("d").unwrap().as_int(), Some(90));
+        assert_eq!(dict.get("e").unwrap().as_str(), Some("off"));
+    }
+
+    #[test]
+    fn test_parse_empty_yaml() {
+        assert_eq!(parse_yaml("").unwrap(), ConfigValue::Null);
+        assert_eq!(parse_yaml("# comment\n").unwrap(), ConfigValue::Null);
+    }
+
+    #[test]
+    fn test_parse_errors() {
+        for (yaml, message) in [
+            ("a: !custom 1", "could not determine a constructor"),
+            ("a: 1\na: 2", "found duplicate key a"),
+            ("a: 18446744073709551615", "does not fit in 64 bits"),
         ] {
-            assert_eq!(parse_yaml(yaml).unwrap(), expected, "{}", yaml);
+            let error = parse_yaml(yaml).unwrap_err().to_string();
+            assert!(error.contains(message), "{}", error);
         }
-    }
-
-    #[test]
-    fn test_parse_tagged_collections() {
-        let config = parse_yaml("!custom {items: !custom [!custom 42, !custom hello]}").unwrap();
-        let dict = config.as_dict().unwrap();
-        let items = dict.get("items").unwrap().as_list().unwrap();
-
-        assert_eq!(
-            items,
-            &vec![
-                ConfigValue::Int(42),
-                ConfigValue::String("hello".to_string())
-            ]
-        );
-    }
-
-    #[test]
-    fn test_parse_tagged_mapping_key() {
-        let config = parse_yaml("!custom name: hello").unwrap();
-        let dict = config.as_dict().unwrap();
-
-        assert_eq!(dict.get("name").unwrap().as_str(), Some("hello"));
     }
 
     #[test]

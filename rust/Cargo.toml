@@ -14,8 +14,6 @@ path = "src/lib.rs"
 crate-type = ["rlib"]
 
 [dependencies]
-serde = "1.0"
-serde_yaml = "0.9"
 indexmap = "2"
 rand = "0.10"
 yaml-rust2 = { version = "0.13", default-features = false }

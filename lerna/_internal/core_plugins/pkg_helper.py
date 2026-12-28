@@ -15,7 +15,7 @@ from importlib.machinery import all_suffixes
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-import yaml
+import lerna.lerna as _rs
 
 if TYPE_CHECKING:
     from importlib.abc import Traversable
@@ -100,9 +100,8 @@ def load_pkg_config(module_path: str, config_path: str) -> dict[str, Any] | None
             return None
 
         content = file_resource.read_text(encoding="utf-8")
-        if not content.strip():
-            return {}
-        return yaml.safe_load(content)
+        config = _rs.parse_yaml(content)
+        return {} if config is None else config
     except (ModuleNotFoundError, FileNotFoundError, TypeError):
         return None
 
