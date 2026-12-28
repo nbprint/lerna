@@ -4,19 +4,21 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use pyo3::exceptions::{PyIOError, PyNotImplementedError, PyTypeError, PyValueError};
+use pyo3::exceptions::{PyIOError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PySet, PyString, PyTuple, PyType};
 
 use lerna::config::{ConfigDict, ConfigValue};
 use lerna::omegaconf::{
     clear_resolver, clear_resolvers, has_resolver, register_resolver, Config, ErrorKind,
-    ListMergeMode, NodeId, ObjectType, OmegaConfError, Resolved, TypeSpec,
+    ListMergeMode, NodeId, ObjectType, OmegaConfError, Resolved, ResolverContext, TypeSpec,
 };
 
+use super::node::any_view;
 use super::schema::{self, to_input};
 use super::{
-    key_of, leaf_to_py, new_config, node_view, read, resolved_to_py, to_py_err, to_value, view_of,
+    active_tree, key_of, leaf_to_py, new_config, node_view, read, resolved_to_py, to_py_err,
+    to_value, view_of,
     write, MissingMandatoryValue, PyDictConfig, PyListConfig, PyTree,
 };
 use crate::config::config_value_to_py;
@@ -651,7 +653,11 @@ impl PyOmegaConf {
     #[staticmethod]
     fn resolve(py: Python<'_>, cfg: &Bound<'_, PyAny>) -> PyResult<()> {
         let (tree, id) = view_of(cfg)?;
-        write(py, &tree, |cfg| cfg.resolve(id))
+        // Read first, so that a resolver can use the config it is called for.
+        let values = read(py, &tree, |cfg| {
+            cfg.resolved_interpolations(id).map_err(to_py_err)
+        })?;
+        write(py, &tree, |cfg| cfg.set_resolved(&values))
     }
 
     /// Register a resolver under the name OmegaConf 2.4 gives this call. The
@@ -672,8 +678,9 @@ impl PyOmegaConf {
 
     /// Register a callable as the resolver behind `${name:arg1,arg2}`.
     ///
-    /// The callable receives the arguments as plain values. Resolvers that take
-    /// `_parent_`, `_node_` or `_root_` are not supported.
+    /// The callable receives the arguments as plain values. A callable with a
+    /// parameter named `_parent_`, `_node_` or `_root_` also receives the container
+    /// that holds the interpolation, its node, or the root of its config.
     #[staticmethod]
     #[pyo3(signature = (name, resolver, *, replace=false, use_cache=false))]
     fn register_new_resolver(
@@ -687,27 +694,41 @@ impl PyOmegaConf {
             .import("inspect")?
             .call_method1("signature", (&resolver,))?
             .getattr("parameters")?;
-        for special in ["_parent_", "_node_", "_root_"] {
-            if parameters.contains(special)? {
-                return Err(PyNotImplementedError::new_err(format!(
-                    "resolver '{name}' takes '{special}', which is not supported"
-                )));
-            }
-        }
-        let call = move |args: &[ConfigValue]| -> PyResult<ConfigValue> {
+        let takes = |special: &str| parameters.contains(special);
+        let (parent, node, root) = (takes("_parent_")?, takes("_node_")?, takes("_root_")?);
+        let call = move |ctx: &ResolverContext<'_>, args: &[ConfigValue]| -> PyResult<ConfigValue> {
             Python::attach(|py| {
                 let args: Vec<Py<PyAny>> = args
                     .iter()
                     .map(|arg| config_value_to_py(py, arg))
                     .collect::<PyResult<_>>()?;
-                let out = resolver.call1(py, PyTuple::new(py, args)?)?;
+                let nodes = PyDict::new(py);
+                if parent || node || root {
+                    let cfg = ctx.config;
+                    let tree = active_tree(py, cfg).ok_or_else(|| {
+                        PyValueError::new_err(
+                            "This resolver takes a node of the config, which is not available here",
+                        )
+                    })?;
+                    let view = |id| any_view(py, tree.clone_ref(py), cfg, id);
+                    if parent {
+                        nodes.set_item("_parent_", ctx.parent().map(view).transpose()?)?;
+                    }
+                    if node {
+                        nodes.set_item("_node_", view(ctx.node)?)?;
+                    }
+                    if root {
+                        nodes.set_item("_root_", view(cfg.root_of(ctx.node))?)?;
+                    }
+                }
+                let out = resolver.call(py, PyTuple::new(py, args)?, Some(&nodes))?;
                 to_value(out.bind(py))
             })
         };
         register_resolver(
             name,
-            move |_, args| {
-                call(args).map(Resolved::Value).map_err(|error| {
+            move |ctx, args| {
+                call(ctx, args).map(Resolved::Value).map_err(|error| {
                     Python::attach(|py| {
                         let kind = error
                             .get_type(py)

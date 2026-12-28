@@ -482,20 +482,45 @@ impl Config {
     /// Replace every interpolation below `id` with its value, as `OmegaConf.resolve`
     /// does. An interpolation to a missing value becomes missing.
     pub fn resolve(&mut self, id: NodeId) -> Result<()> {
-        for key in self.keys(id) {
-            let Some(child) = self.child(id, &key) else {
-                continue;
-            };
-            if !self.is_interpolation(child) {
-                self.resolve(child)?;
-                continue;
+        let values = self.resolved_interpolations(id)?;
+        self.set_resolved(&values)
+    }
+
+    /// The value of every interpolation below `id`, with the container and the key
+    /// that hold it. Reading and writing are separate steps so that a resolver can
+    /// read the config while it is being resolved.
+    pub fn resolved_interpolations(
+        &self,
+        id: NodeId,
+    ) -> Result<Vec<(NodeId, String, ConfigValue)>> {
+        let mut values = Vec::new();
+        let mut pending = vec![id];
+        while let Some(container) = pending.pop() {
+            for key in self.keys(container) {
+                let Some(child) = self.child(container, &key) else {
+                    continue;
+                };
+                if !self.is_interpolation(child) {
+                    pending.push(child);
+                    continue;
+                }
+                let value = match self.deref(child).and_then(|resolved| self.plain(&resolved)) {
+                    Ok(value) => value,
+                    Err(e) if e.kind == ErrorKind::InterpolationToMissingValue => {
+                        ConfigValue::Missing
+                    }
+                    Err(e) => return Err(e),
+                };
+                values.push((container, key, value));
             }
-            let value = match self.deref(child).and_then(|resolved| self.plain(&resolved)) {
-                Ok(value) => value,
-                Err(e) if e.kind == ErrorKind::InterpolationToMissingValue => ConfigValue::Missing,
-                Err(e) => return Err(e),
-            };
-            self.set(id, &key, &value)?;
+        }
+        Ok(values)
+    }
+
+    /// Store the values that [`Config::resolved_interpolations`] found.
+    pub fn set_resolved(&mut self, values: &[(NodeId, String, ConfigValue)]) -> Result<()> {
+        for (container, key, value) in values {
+            self.set(*container, key, value)?;
         }
         Ok(())
     }
