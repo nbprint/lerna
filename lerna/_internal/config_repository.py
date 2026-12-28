@@ -240,6 +240,7 @@ class ConfigRepository(IConfigRepository):
                     optional=keywords.optional,
                     override=keywords.override,
                 )
+                default.normalize_shorthand()
 
             elif isinstance(item, str):
                 path, package, _package2 = self._split_group(item)

@@ -300,8 +300,109 @@ def get_valid_filename(s: str) -> str:
     return re.sub(r"(?u)[^-\w.]", "", s)
 
 
+@dataclass
+class OverrideDirnameOptions:
+    kv_sep: str = "="
+    item_sep: str = ","
+    exclude_keys: list[str] = field(default_factory=list)
+    element_resolver: str | None = None
+
+
+def _get_override_dirname_options(options: dict[str, Any] | DictConfig | None, hydra_conf: DictConfig) -> OverrideDirnameOptions:
+    if options is None:
+        old = hydra_conf.job.config.override_dirname
+        if not isinstance(old.kv_sep, str):
+            raise TypeError("hydra_override_dirname kv_sep must be a string")
+        if not isinstance(old.item_sep, str):
+            raise TypeError("hydra_override_dirname item_sep must be a string")
+        if not OmegaConf.is_list(old.exclude_keys):
+            raise TypeError("hydra_override_dirname exclude_keys must be a list")
+        if not all(isinstance(key, str) for key in old.exclude_keys):
+            raise TypeError("hydra_override_dirname exclude_keys must contain strings")
+        return OverrideDirnameOptions(
+            kv_sep=old.kv_sep,
+            item_sep=old.item_sep,
+            exclude_keys=list(old.exclude_keys),
+        )
+
+    if isinstance(options, DictConfig):
+        options = cast(dict[str, Any], OmegaConf.to_container(options, resolve=True))
+
+    if not isinstance(options, dict):
+        raise TypeError("hydra_override_dirname options must be a dictionary")
+
+    kv_sep = options.get("kv_sep", "=")
+    if not isinstance(kv_sep, str):
+        raise TypeError("hydra_override_dirname kv_sep must be a string")
+
+    item_sep = options.get("item_sep", ",")
+    if not isinstance(item_sep, str):
+        raise TypeError("hydra_override_dirname item_sep must be a string")
+
+    exclude_keys = options.get("exclude_keys", [])
+    if not isinstance(exclude_keys, (list, tuple)) and not OmegaConf.is_list(exclude_keys):
+        raise TypeError("hydra_override_dirname exclude_keys must be a list")
+    if not all(isinstance(key, str) for key in exclude_keys):
+        raise TypeError("hydra_override_dirname exclude_keys must contain strings")
+
+    element_resolver = options.get("element_resolver")
+    if element_resolver is not None and not isinstance(element_resolver, str):
+        raise TypeError("hydra_override_dirname element_resolver must be a string")
+
+    return OverrideDirnameOptions(
+        kv_sep=kv_sep,
+        item_sep=item_sep,
+        exclude_keys=list(exclude_keys),
+        element_resolver=element_resolver,
+    )
+
+
+def _resolve_override_dirname_item(item: str, root: DictConfig, element_resolver: str | None) -> str:
+    if "${" not in item and element_resolver is None:
+        return item
+
+    key = "_hydra_override_dirname_item"
+    cfg = copy.deepcopy(root)
+    with open_dict(cfg):
+        cfg[key] = item
+        if element_resolver is not None:
+            cfg[f"{key}_resolved"] = f"${{{element_resolver}:${{{key}}}}}"
+            key = f"{key}_resolved"
+    resolved = OmegaConf.select(cfg, key)
+    assert resolved is not None
+    return str(resolved)
+
+
+def hydra_override_dirname(options: dict[str, Any] | DictConfig | None = None, *, _root_: DictConfig) -> str:
+    hydra_conf = OmegaConf.select(_root_, "hydra", default=None)
+    if hydra_conf is None:
+        hydra_conf = cast(DictConfig, HydraConfig.get())
+    assert isinstance(hydra_conf, DictConfig)
+
+    opts = _get_override_dirname_options(options, hydra_conf)
+    if opts.element_resolver is not None and not OmegaConf.has_resolver(opts.element_resolver):
+        raise ValueError(f"Unknown OmegaConf resolver '{opts.element_resolver}'")
+
+    task_overrides = OmegaConf.to_container(hydra_conf.overrides.task, resolve=False)
+    assert isinstance(task_overrides, list)
+
+    from lerna.core.override_parser.overrides_parser import OverridesParser
+
+    items = []
+    for override in OverridesParser.create().parse_overrides(task_overrides):
+        if override.key_or_group in opts.exclude_keys:
+            continue
+
+        assert override.input_line is not None
+        items.append(override.input_line)
+
+    items.sort()
+    return opts.item_sep.join(_resolve_override_dirname_item(item.replace("=", opts.kv_sep), _root_, opts.element_resolver) for item in items)
+
+
 def setup_globals() -> None:
     # please add documentation when you add a new resolver
+    _register_resolver("hydra_override_dirname", hydra_override_dirname, replace=True)
     _register_resolver(
         "now",
         lambda pattern: datetime.now().strftime(pattern),

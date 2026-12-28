@@ -71,7 +71,15 @@ class Overrides:
 
     deletions: dict[str, Deletion]
 
-    def __init__(self, repo: IConfigRepository, overrides_list: list[Override]) -> None:
+    # Override keys that also select a group default by the group it is written with
+    written_keys: set[str]
+    known_written_keys: set[str]
+    written_keys_of_overrides: dict[str, str]
+
+    def __init__(self, repo: IConfigRepository, overrides_list: list[Override], written_keys: set[str] | None = None) -> None:
+        self.written_keys = written_keys or set()
+        self.known_written_keys = set()
+        self.written_keys_of_overrides = {}
         self.override_choices = {}
         self.override_metadata = {}
         self.append_group_defaults = []
@@ -314,6 +322,10 @@ class Overrides:
     def add_override(self, parent_config_path: str, default: GroupDefault) -> None:
         assert default.override
         key = default.get_override_key()
+        # Called during the reverse traversal of the defaults tree, so the first
+        # override registered for a key is the last one in depth first order and
+        # first-wins keeps it. External (command line) overrides are registered in
+        # __init__, before the traversal, and therefore always take priority.
         if key not in self.override_choices:
             self.override_choices[key] = default.value
             self.override_metadata[key] = OverrideMetadata(
@@ -321,6 +333,27 @@ class Overrides:
                 containing_config_path=parent_config_path,
                 relative_key=default.get_relative_override_key(),
             )
+
+    def restore_written_group(self, default: GroupDefault) -> bool:
+        """Give the default the group it is written with if an override uses the key of that group."""
+        written = copy.copy(default)
+        written.restore_shorthand()
+        key = written.get_override_key()
+        if default.override:
+            self.written_keys_of_overrides[default.get_override_key()] = key
+        else:
+            self.known_written_keys.add(key)
+        if default.original_group is None or key not in self.written_keys:
+            return False
+        default.restore_shorthand()
+        return True
+
+    def unmatched_written_keys(self) -> set[str]:
+        """The keys of unused overrides and deletions that match the group with which a default is written."""
+        unused = {key for key, meta in self.override_metadata.items() if not meta.used}
+        unused |= {self.written_keys_of_overrides[key] for key in unused if key in self.written_keys_of_overrides}
+        unused |= {key for key, deletion in self.deletions.items() if not deletion.used}
+        return unused & self.known_written_keys
 
     def is_overridden(
         self,
@@ -344,6 +377,17 @@ class Overrides:
     def ensure_overrides_used(self) -> None:
         for key, meta in self.override_metadata.items():
             if not meta.used:
+                if not meta.external_override:
+                    # A Defaults List override must target a Group Default that
+                    # precedes it in the effective depth-first Defaults List.
+                    # Later entries, such as command line appends, are not
+                    # eligible targets and are not suggested as candidates.
+                    value = self.override_choices[key]
+                    msg = f"Invalid Defaults List override '{meta.relative_key}: {value}'.\nNo earlier Group Default for '{key}' exists to override."
+                    if meta.containing_config_path is not None:
+                        msg = f"In '{meta.containing_config_path}': {msg}"
+                    raise ConfigCompositionException(msg)
+
                 group = key.split("@")[0]
                 choices = self.known_choices_per_group.get(group, set())
 
@@ -605,6 +649,7 @@ def _resolve_deferred_interpolations(
                 # Another deferred subtree may provide the missing choice.
                 continue
 
+            _validate_paths(candidate, tree.node)
             candidate.update_parent(
                 tree.node.get_group_path(),
                 tree.node.get_final_package(),
@@ -643,6 +688,33 @@ def _resolve_deferred_interpolations(
     fail_on_unresolved(root)
 
 
+def _validate_paths(default: InputDefault, parent: InputDefault) -> None:
+    if isinstance(default, ConfigDefault):
+        assert default.path is not None
+        paths = [("config", default.path)]
+    elif isinstance(default, GroupDefault):
+        assert default.group is not None
+        paths = [("config group", default.group)]
+        if default.is_name():
+            name = default.get_name()
+            if name is not None:
+                paths.append(("config option", name))
+        else:
+            paths.extend(("config option", option) for option in default.get_options())
+    else:
+        return
+
+    # Hydra also rejects '..' here. Lerna supports it (Hydra #2878).
+    for path_type, path in paths:
+        if "\\" in path:
+            location = "" if parent.is_virtual() else f"In {parent.get_config_path()}: "
+            raise ConfigCompositionException(
+                f"{location}Backslash ('\\') in Defaults List {path_type} paths is not supported ('{path}').\n"
+                "Use '/' as the config group separator; it is the only supported separator, regardless of the operating system.\n"
+                "See https://hydra.cc/docs/advanced/defaults_list/ for more information."
+            )
+
+
 def _update_overrides(
     defaults_list: list[InputDefault],
     overrides: Overrides,
@@ -658,12 +730,7 @@ def _update_overrides(
 
         if d.is_self():
             continue
-        # Fix for Hydra #2935: External appends (CLI +group=value) should use
-        # absolute paths from root, not relative to the parent config's subfolder.
-        if isinstance(d, GroupDefault) and d.external_append:
-            d.update_parent("", parent.get_final_package())
-        else:
-            d.update_parent(parent.get_group_path(), parent.get_final_package())
+        d.update_parent(parent.get_group_path(), parent.get_final_package())
 
         if seen_override and not (d.is_override() or d.is_external_append()):
             assert isinstance(last_override_seen, GroupDefault)
@@ -693,7 +760,9 @@ def _update_overrides(
                         """
                     )
                 )
-            overrides.add_override(parent.get_config_path(), d)
+            # Overrides are registered when they are encountered during the
+            # reverse traversal in _create_defaults_tree_impl, not here, so
+            # that the last override in depth first order wins.
 
 
 def _has_config_content(cfg: DictConfig) -> bool:
@@ -783,6 +852,9 @@ def _create_defaults_tree_impl(
     if is_root_config:
         defaults_list.extend(overrides.append_group_defaults)
 
+    for d in defaults_list:
+        _validate_paths(d, parent)
+
     _update_overrides(defaults_list, overrides, parent, interpolated_subtree)
 
     def add_child(
@@ -819,17 +891,23 @@ def _create_defaults_tree_impl(
             d.update_parent(root.node.parent_base_dir, root.node.get_package())
             children.append(d)
         else:
+            restored = isinstance(d, GroupDefault) and overrides.restore_written_group(d)
+
             if d.is_override():
+                assert isinstance(d, GroupDefault)
+                overrides.add_override(parent.get_config_path(), d)
                 continue
 
-            # Skip update_parent for external_append items - they were already
-            # handled in _update_overrides with the correct path (Hydra #2935 fix).
-            if not (isinstance(d, GroupDefault) and d.external_append):
-                d.update_parent(parent.get_group_path(), parent.get_final_package())
+            d.update_parent(parent.get_group_path(), parent.get_final_package())
 
             if overrides.is_overridden(d, eligible_override_keys):
                 assert isinstance(d, GroupDefault)
                 overrides.override_default_option(d)
+
+            _validate_paths(d, parent)
+
+            if restored and isinstance(d, GroupDefault) and not overrides.is_deleted(d):
+                d.normalize_shorthand()
 
             if isinstance(d, GroupDefault) and d.is_options():
                 # overriding may change from options to name
@@ -838,13 +916,18 @@ def _create_defaults_tree_impl(
                         raise ConfigCompositionException(f"In '{path}': Defaults List interpolation is not supported in options list items")
 
                     assert d.group is not None
+                    external = d.is_external_append()
                     node = ConfigDefault(
-                        path=d.group + "/" + item,
+                        path=f"{d.get_group_path() if external else d.group}/{item}",
                         _name=item,
                         package=d.package,
                         optional=d.is_optional(),
                     )
-                    node.update_parent(parent.get_group_path(), parent.get_final_package())
+                    if external:
+                        # External appends are already absolute in the config namespace.
+                        node.update_parent("", "")
+                    else:
+                        node.update_parent(parent.get_group_path(), parent.get_final_package())
                     new_root = DefaultsTreeNode(node=node, parent=root)
                     add_child(children, new_root)
 
@@ -1006,16 +1089,26 @@ def create_defaults_list(
     """
     # Use Python implementation for defaults list
     # Config composition is accelerated by Rust in _try_rust_compose()
-    overrides = Overrides(repo=repo, overrides_list=overrides_list)
-    defaults, tree = _create_defaults_list(
-        repo,
-        config_name,
-        overrides,
-        prepend_hydra=prepend_hydra,
-        skip_missing=skip_missing,
-    )
-    overrides.ensure_overrides_used()
-    overrides.ensure_deletions_used()
+    written_keys: set[str] = set()
+    while True:
+        overrides = Overrides(repo=repo, overrides_list=overrides_list, written_keys=written_keys)
+        try:
+            defaults, tree = _create_defaults_list(
+                repo,
+                config_name,
+                overrides,
+                prepend_hydra=prepend_hydra,
+                skip_missing=skip_missing,
+            )
+            overrides.ensure_overrides_used()
+            overrides.ensure_deletions_used()
+            break
+        except ConfigCompositionException:
+            # Hydra stops here. With `foo: bar/baz`, Lerna also accepts an override of `foo`, not only of `foo/bar`.
+            unmatched = overrides.unmatched_written_keys() - written_keys
+            if not unmatched:
+                raise
+            written_keys = written_keys | unmatched
     return DefaultsList(
         defaults=defaults,
         config_overrides=overrides.config_overrides,
@@ -1025,6 +1118,33 @@ def create_defaults_list(
     )
 
 
+def _has_normalized_ancestor(tree: DefaultsTreeNode) -> GroupDefault | None:
+    curr: DefaultsTreeNode | None = tree
+    while curr is not None:
+        node = curr.node
+        if isinstance(node, GroupDefault) and node.original_group is not None:
+            return node
+        curr = curr.parent
+    return None
+
+
+def _get_old_path(tree: DefaultsTreeNode) -> str:
+    """The path the config had when a slash in a group choice stayed in the choice."""
+    nodes: list[InputDefault] = []
+    curr: DefaultsTreeNode | None = tree
+    while curr is not None:
+        nodes.append(copy.copy(curr.node))
+        curr = curr.parent
+
+    parent_base_dir = ""
+    for node in reversed(nodes):
+        if isinstance(node, GroupDefault) and node.original_group is not None:
+            node.group = node.original_group
+        node.parent_base_dir = parent_base_dir
+        parent_base_dir = "" if node.is_virtual() else node.get_group_path()
+    return nodes[0].get_config_path()
+
+
 def config_not_found_error(repo: IConfigRepository, tree: DefaultsTreeNode) -> None:
     element = tree.node
     options = None
@@ -1032,6 +1152,27 @@ def config_not_found_error(repo: IConfigRepository, tree: DefaultsTreeNode) -> N
     if isinstance(element, GroupDefault):
         group = element.get_group_path()
         options = repo.get_group_options(group, ObjectType.CONFIG)
+
+    # Check if the failure is caused by relying on the old slash-containing group defaults behavior
+    norm_node = _has_normalized_ancestor(tree)
+    if norm_node is not None:
+        old_path = _get_old_path(tree)
+        if repo.config_exists(old_path):
+            orig_gp = norm_node.original_group
+            assert orig_gp is not None
+            norm_gp = norm_node.group
+            assert norm_gp is not None
+            msg = dedent(
+                f"""\
+            Could not load '{element.get_config_path()}'.
+            However, a config was found at '{old_path}', which indicates this application
+            relies on the deprecated slash-containing default option shorthand behavior.
+            In Hydra 1.4, defaults list items like '{orig_gp}: {norm_gp[len(orig_gp) + 1 :]}/...' are
+            normalized early to '{norm_gp}: ...'. Please update your configs or refer to the
+            migration page: https://hydra.cc/docs/upgrades/1.3_to_1.4/slash_in_default/
+            """
+            )
+            raise ConfigCompositionException(msg)
 
     if element.primary:
         msg = dedent(

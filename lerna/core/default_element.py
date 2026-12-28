@@ -491,6 +491,9 @@ class GroupDefault(InputDefault):
     # True if this item was added using +foo=bar from the external overrides
     external_append: bool = field(default=False, compare=False, repr=False)
 
+    # The group as written, if normalize_shorthand() changed it
+    original_group: str | None = field(default=None, compare=False, repr=False)
+
     def __post_init__(self) -> None:
         assert self.group is not None and self.group != ""
         if self.package == "_here_":
@@ -514,7 +517,7 @@ class GroupDefault(InputDefault):
             absolute = True
         else:
             group = self.group
-            absolute = False
+            absolute = self.external_append
 
         if self.parent_base_dir == "" or absolute:
             result = group
@@ -549,7 +552,7 @@ class GroupDefault(InputDefault):
     def get_final_package(self, default_to_package_header: bool = True) -> str:
         name = self.get_name() if self.is_name() else None
         return self._get_final_package(
-            self._get_parent_package(),
+            "" if self.external_append else self._get_parent_package(),
             self.get_package(default_to_package_header=default_to_package_header),
             name,
         )
@@ -594,6 +597,26 @@ See http://hydra.cc/docs/1.1/upgrades/1.0_to_1.1/defaults_list_interpolation for
 
             resolved, suffix = self._resolve_interpolation_impl(known_choices, name)
             self.value = suffix if "/" not in resolved else resolved
+
+            self.normalize_shorthand()
+            if self.original_group is not None:
+                self.value = suffix
+
+    def normalize_shorthand(self) -> None:
+        """Make the slash of a choice part of the group: ``foo: bar/baz`` is ``foo/bar: baz``."""
+        if isinstance(self.value, str) and "/" in self.value and "${" not in self.value and ".." not in self.value.split("/"):
+            prefix, name = self.value.rsplit("/", 1)
+            self.original_group = self.group
+            self.group = f"{self.group}/{prefix}"
+            self.value = name
+
+    def restore_shorthand(self) -> None:
+        """Undo normalize_shorthand()."""
+        if self.original_group is not None:
+            assert self.group is not None
+            self.value = f"{self.group[len(self.original_group) + 1 :]}/{self.value}"
+            self.group = self.original_group
+            self.original_group = None
 
     def is_missing(self) -> bool:
         if self.is_name():
