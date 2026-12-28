@@ -7,6 +7,7 @@ Tests are adapted from omry/omegaconf test suite.
 
 import copy
 import enum
+import inspect
 import pathlib
 import pickle
 import sys
@@ -379,10 +380,60 @@ class TestResolvers:
         with pytest.raises(UnsupportedInterpolationType):
             _ = cfg.a
 
-    def test_special_parameters_are_not_supported(self) -> None:
-        with pytest.raises(NotImplementedError, match="_parent_"):
-            OmegaConf.register_new_resolver("test_rust.special", lambda x, _parent_: x)
-        assert not OmegaConf.has_resolver("test_rust.special")
+    @pytest.mark.parametrize(
+        "read",
+        [
+            pytest.param(lambda api, cfg: cfg.sub.root, id="root"),
+            pytest.param(lambda api, cfg: cfg.sub.parent, id="parent"),
+            pytest.param(lambda api, cfg: cfg.sub.node, id="node"),
+            pytest.param(lambda api, cfg: cfg.sub.all, id="all"),
+            pytest.param(lambda api, cfg: cfg.sub.chain, id="through_another_interpolation"),
+            pytest.param(lambda api, cfg: cfg.seq[0], id="list_node"),
+            pytest.param(lambda api, cfg: cfg.seq[1], id="list_parent"),
+            pytest.param(lambda api, cfg: cfg.selected, id="select_in_resolver"),
+            pytest.param(lambda api, cfg: api.OmegaConf.select(cfg, "sub.all"), id="select"),
+            pytest.param(lambda api, cfg: api.OmegaConf.to_container(cfg.sub, resolve=True), id="to_container"),
+            pytest.param(lambda api, cfg: api.OmegaConf.to_yaml(cfg.sub, resolve=True), id="to_yaml"),
+        ],
+    )
+    def test_resolver_receives_the_nodes_it_asks_for(self, read: Any) -> None:
+        import omegaconf
+
+        def outcome(api: Any) -> Any:
+            # OmegaConf 2.4 deprecates register_new_resolver, and 2.3 has an older register_resolver.
+            register = api.OmegaConf.register_resolver
+            if "annotation_validation" not in inspect.signature(register).parameters:
+                register = api.OmegaConf.register_new_resolver
+            register("test_rust.root", lambda key, *, _root_: _root_[key], replace=True)
+            register("test_rust.parent", lambda key, *, _parent_: _parent_[key], replace=True)
+            register("test_rust.node", lambda *, _node_: _node_._key(), replace=True)
+            register("test_rust.all", lambda a, _parent_, _root_, _node_: f"{a}-{_parent_.y}-{_root_.x}-{_node_._key()}", replace=True)
+            register("test_rust.select", lambda key, *, _root_: api.OmegaConf.select(_root_, key), replace=True)
+            cfg = api.OmegaConf.create(
+                {
+                    "x": 1,
+                    "sub": {
+                        "y": 2,
+                        "root": "${test_rust.root:x}",
+                        "parent": "${test_rust.parent:y}",
+                        "node": "${test_rust.node:}",
+                        "all": "${test_rust.all:q}",
+                        "chain": "${test_rust.root:via}",
+                    },
+                    "via": "${sub.parent}",
+                    "seq": ["${test_rust.node:}", "${test_rust.parent:2}", 3],
+                    "selected": "${test_rust.select:sub.y}",
+                }
+            )
+            return read(api, cfg)
+
+        assert outcome(rust_omegaconf) == outcome(omegaconf)
+
+    def test_resolve_with_a_resolver_that_reads_the_config(self) -> None:
+        OmegaConf.register_new_resolver("test_rust.root", lambda key, *, _root_: _root_[key], replace=True)
+        cfg = OmegaConf.create({"x": 1, "sub": {"y": 2, "a": "${test_rust.root:x}"}, "b": "${test_rust.root:sub}"})
+        OmegaConf.resolve(cfg)
+        assert OmegaConf.to_container(cfg) == {"x": 1, "sub": {"y": 2, "a": 1}, "b": {"y": 2, "a": 1}}
 
 
 class TestResolve:
@@ -947,6 +998,7 @@ def _node_cases() -> list:
         "container_node": on(["a"], lambda oc, cfg, node: node._get_node("l")),
         "list_node": on(["a", "l"], lambda oc, cfg, node: (node._get_node(0)._value(), node._get_node(-1))),
         "list_node_out_of_range": on(["a", "l"], lambda oc, cfg, node: node._get_node(9)),
+        "parent_container": on(["a", "l"], lambda oc, cfg, node: (node._get_parent_container(), cfg._get_parent_container())),
         "typed_leaf": on(
             ["u"], lambda oc, cfg, node: (node._get_node("age")._value(), node._get_node("color")._value(), node._get_node("name")._is_missing())
         ),

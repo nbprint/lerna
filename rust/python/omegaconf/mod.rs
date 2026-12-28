@@ -17,6 +17,8 @@ pub use dictconfig::PyDictConfig;
 pub use listconfig::PyListConfig;
 pub use omegaconf::{PyConfigValue, PyOmegaConf};
 
+use std::cell::RefCell;
+
 use pyo3::create_exception;
 use pyo3::exceptions::{PyException, PyIndexError, PyKeyError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
@@ -151,13 +153,52 @@ pub(crate) fn view_of(obj: &Bound<'_, PyAny>) -> PyResult<(Py<PyTree>, NodeId)> 
     }
 }
 
+thread_local! {
+    /// The trees whose configs are being read, innermost last, each with the
+    /// address of its config.
+    static ACTIVE: RefCell<Vec<(Py<PyTree>, usize)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Marks a tree as being read until it is dropped.
+struct Active;
+
+impl Active {
+    fn enter(py: Python<'_>, tree: &Py<PyTree>, cfg: &Config) -> Self {
+        let address = std::ptr::from_ref(cfg) as usize;
+        ACTIVE.with(|active| active.borrow_mut().push((tree.clone_ref(py), address)));
+        Active
+    }
+}
+
+impl Drop for Active {
+    fn drop(&mut self) {
+        ACTIVE.with(|active| active.borrow_mut().pop());
+    }
+}
+
+/// The tree that holds `cfg`, when `cfg` is being read through [`read`]. A resolver
+/// uses this to hand the nodes of the config it is called for to Python.
+pub(crate) fn active_tree(py: Python<'_>, cfg: &Config) -> Option<Py<PyTree>> {
+    let address = std::ptr::from_ref(cfg) as usize;
+    ACTIVE.with(|active| {
+        active
+            .borrow()
+            .iter()
+            .rev()
+            .find(|(_, held)| *held == address)
+            .map(|(tree, _)| tree.clone_ref(py))
+    })
+}
+
 /// Run `f` on the config of a tree.
 pub(crate) fn read<T>(
     py: Python<'_>,
     tree: &Py<PyTree>,
     f: impl FnOnce(&Config) -> PyResult<T>,
 ) -> PyResult<T> {
-    f(&tree.bind(py).try_borrow()?.cfg)
+    let borrowed = tree.bind(py).try_borrow()?;
+    let _active = Active::enter(py, tree, &borrowed.cfg);
+    f(&borrowed.cfg)
 }
 
 /// Run `f` on the config of a tree, to change it. This fails while the config is

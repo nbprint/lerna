@@ -422,6 +422,11 @@ macro_rules! node_methods {
                 $crate::omegaconf::node::parent(py, &tree, id)
             }
 
+            /// The same as `_get_parent`, because the parent of a node is a container.
+            fn _get_parent_container(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
+                self._get_parent(py)
+            }
+
             fn _get_root(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
                 let (tree, id) = self.at(py)?;
                 $crate::omegaconf::node::root(py, &tree, id)
