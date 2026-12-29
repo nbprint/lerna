@@ -40,7 +40,12 @@ def cast_choice(value: ChoiceSweep, function: Callable[..., Any]) -> ChoiceSweep
         choice = function(item)
         assert is_type_matching(choice, ElementType)
         choices.append(choice)
-    return ChoiceSweep(simple_form=value.simple_form, list=choices)
+    return ChoiceSweep(
+        simple_form=value.simple_form,
+        list=choices,
+        tags=copy(value.tags),
+        shuffle=value.shuffle,
+    )
 
 
 def cast_interval(value: IntervalSweep, function: Callable[..., Any]) -> IntervalSweep:
@@ -200,7 +205,8 @@ def cast_bool(*args: CastType, value: CastType | None = None) -> Any:
     return bool(value)
 
 
-def choice(*args: str | float | bool | dict[Any, Any] | list[Any] | ChoiceSweep) -> ChoiceSweep:
+# The annotations of these functions are checked when they are called, and an int does not match float.
+def choice(*args: str | int | float | bool | dict[Any, Any] | list[Any] | ChoiceSweep) -> ChoiceSweep:  # noqa: PYI041
     """
     A choice sweep over the specified values
     """
@@ -219,9 +225,9 @@ def choice(*args: str | float | bool | dict[Any, Any] | list[Any] | ChoiceSweep)
 
 
 def range(
-    start: float,
-    stop: float | None = None,
-    step: float = 1,
+    start: int | float,  # noqa: PYI041
+    stop: int | float | None = None,  # noqa: PYI041
+    step: int | float = 1,  # noqa: PYI041
 ) -> RangeSweep:
     """
     Range defines a sweep over a range of integer or floating-point values.
@@ -238,7 +244,7 @@ def range(
     return RangeSweep(start=start, stop=stop, step=step)
 
 
-def interval(start: float, end: float) -> IntervalSweep:
+def interval(start: int | float, end: int | float) -> IntervalSweep:  # noqa: PYI041
     """
     A continuous interval between two floating point values.
     value=interval(x,y) is interpreted as x <= value < y

@@ -19,41 +19,15 @@ class FunctionCall:
 
 @dataclass
 class Functions:
-    # Names of functions that the Rust parser handles natively
-    RUST_NATIVE_FUNCTIONS: set = field(
-        default_factory=lambda: {
-            "choice",
-            "range",
-            "interval",
-            "shuffle",
-            "sort",
-            "tag",
-            "glob",
-            "int",
-            "float",
-            "str",
-            "bool",
-            "json_str",
-            "extend_list",
-        }
-    )
-
     definitions: dict[str, inspect.Signature] = field(default_factory=dict)
     functions: dict[str, Callable[..., Any]] = field(default_factory=dict)
-    # Tracks which Rust-native functions have been overridden by user registrations
-    user_overrides: set = field(default_factory=set)
 
-    def register(self, name: str, func: Callable[..., Any], _builtin: bool = False) -> None:
+    def register(self, name: str, func: Callable[..., Any]) -> None:
         if name in self.definitions:
             raise HydraException(f"Function named '{name}' is already registered")
 
         self.definitions[name] = inspect.signature(func)
         self.functions[name] = func
-
-        # Track if this is a user override of a Rust-native function
-        # _builtin=True is used by create_functions() to avoid marking defaults as overrides
-        if not _builtin and name in self.RUST_NATIVE_FUNCTIONS:
-            self.user_overrides.add(name)
 
     def eval(self, func: FunctionCall) -> Any:
         if func.name not in self.definitions:

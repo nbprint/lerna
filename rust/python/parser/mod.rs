@@ -3,7 +3,7 @@
 
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList, PySet};
+use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyList, PySet, PyString};
 use std::sync::Arc;
 
 use lerna::{
@@ -13,6 +13,7 @@ use lerna::{
     RangeCast as RustRangeCast, RangeSweep as RustRangeSweep, ValueType as RustValueType,
 };
 
+use crate::omegaconf::opaque;
 use crate::override_types::{PyKey, PyOverrideType, PyQuotedString, PyValueType};
 
 /// Wrapper around Python Functions object to call user-defined functions from Rust.
@@ -36,50 +37,15 @@ impl PyFunctionCallback {
 unsafe impl Send for PyFunctionCallback {}
 unsafe impl Sync for PyFunctionCallback {}
 
-/// Functions that the Rust parser handles natively.
-/// has_function returns False for these unless Python explicitly marks them as shadowed.
-const RUST_NATIVE_FUNCTIONS: &[&str] = &[
-    "choice",
-    "range",
-    "interval",
-    "shuffle",
-    "sort",
-    "tag",
-    "glob",
-    "int",
-    "float",
-    "str",
-    "bool",
-    "json_str",
-    "extend_list",
-];
-
 impl FunctionCallback for PyFunctionCallback {
     fn has_function(&self, name: &str) -> bool {
-        // For Rust-native functions, check if Python has a user override
-        if RUST_NATIVE_FUNCTIONS.contains(&name) {
-            Python::attach(|py| {
-                let func_obj = self.functions.bind(py);
-                // Check if Functions has a 'user_overrides' set containing this name
-                if let Ok(user_overrides) = func_obj.getattr("user_overrides") {
-                    if let Ok(contains) = user_overrides.call_method1("__contains__", (name,)) {
-                        return contains.extract::<bool>().unwrap_or(false);
-                    }
-                }
-                false
-            })
-        } else {
-            // For non-native functions, just check if it exists
-            Python::attach(|py| {
-                let func_obj = self.functions.bind(py);
-                if let Ok(definitions) = func_obj.getattr("definitions") {
-                    if let Ok(contains) = definitions.call_method1("__contains__", (name,)) {
-                        return contains.extract::<bool>().unwrap_or(false);
-                    }
-                }
-                false
-            })
-        }
+        Python::attach(|py| {
+            self.functions
+                .bind(py)
+                .getattr("definitions")
+                .and_then(|definitions| definitions.contains(name))
+                .unwrap_or(false)
+        })
     }
 
     fn call(
@@ -87,209 +53,61 @@ impl FunctionCallback for PyFunctionCallback {
         name: &str,
         args: Vec<RustParsedElement>,
         kwargs: Vec<(String, RustParsedElement)>,
+        source: &str,
     ) -> Result<RustParsedElement, String> {
         Python::attach(|py| {
-            let func_obj = self.functions.bind(py);
-
-            // Build a FunctionCall-like object to pass to Functions.eval
-            // We need to create a dict with name, args, kwargs
-            let py_args = PyList::empty(py);
-            for arg in &args {
-                match parsed_element_to_py(py, arg) {
-                    Ok(py_arg) => {
-                        py_args.append(py_arg).map_err(|e| e.to_string())?;
-                    }
-                    Err(e) => return Err(e.to_string()),
+            let call = || -> PyResult<RustParsedElement> {
+                // Elements hold quoted strings of the Rust class
+                let convert = py
+                    .import("lerna.core.override_parser.overrides_parser")?
+                    .getattr("_convert_rust_value")?;
+                let py_args = PyList::empty(py);
+                for arg in &args {
+                    py_args.append(convert.call1((parsed_element_to_py(py, arg)?,))?)?;
                 }
-            }
-
-            let py_kwargs = PyDict::new(py);
-            for (key, val) in &kwargs {
-                match parsed_element_to_py(py, val) {
-                    Ok(py_val) => {
-                        py_kwargs.set_item(key, py_val).map_err(|e| e.to_string())?;
-                    }
-                    Err(e) => return Err(e.to_string()),
+                let py_kwargs = PyDict::new(py);
+                for (key, value) in &kwargs {
+                    py_kwargs.set_item(key, convert.call1((parsed_element_to_py(py, value)?,))?)?;
                 }
-            }
-
-            // Build function call string for error messages
-            let call_str = build_function_call_string(name, &args, &kwargs);
-
-            // Call functions.eval() with a FunctionCall object
-            // First we need to create a FunctionCall instance
-            let func_call_mod = py
-                .import("lerna._internal.grammar.functions")
-                .map_err(|e| e.to_string())?;
-            let func_call_class = func_call_mod
-                .getattr("FunctionCall")
-                .map_err(|e| e.to_string())?;
-            let func_call = func_call_class
-                .call1((name, py_args, py_kwargs.into_mapping()))
-                .map_err(|e| e.to_string())?;
-
-            // Now call functions.eval(func_call)
-            let result = func_obj.call_method1("eval", (func_call,));
-
-            match result {
-                Ok(r) => py_to_parsed_element(py, &r),
-                Err(e) => {
-                    let msg = e.to_string();
-                    // Format TypeError errors specially for Hydra compatibility
-                    if msg.contains("TypeError:") || msg.contains("TypeError(") {
-                        let type_msg = msg.strip_prefix("TypeError: ").unwrap_or(&msg);
-                        Err(format!(
-                            "TypeError while evaluating '{}': {}",
-                            call_str, type_msg
-                        ))
-                    } else {
-                        Err(msg)
-                    }
-                }
-            }
+                let function_call = py
+                    .import("lerna._internal.grammar.functions")?
+                    .getattr("FunctionCall")?
+                    .call1((name, py_args, py_kwargs))?;
+                let result = self
+                    .functions
+                    .bind(py)
+                    .call_method1("eval", (function_call,))?;
+                py_to_parsed_element(&result)
+            };
+            call().map_err(|e| {
+                let kind = e
+                    .get_type(py)
+                    .name()
+                    .map_or_else(|_| "Error".to_string(), |name| name.to_string());
+                format!("{} while evaluating '{}': {}", kind, source, e.value(py))
+            })
         })
     }
 }
 
-/// Build a string representation of a function call for error messages
-fn build_function_call_string(
-    name: &str,
-    args: &[RustParsedElement],
-    kwargs: &[(String, RustParsedElement)],
-) -> String {
-    let mut parts = Vec::new();
-
-    for arg in args {
-        parts.push(elem_to_source(arg));
-    }
-
-    for (key, val) in kwargs {
-        parts.push(format!("{}={}", key, elem_to_source(val)));
-    }
-
-    format!("{}({})", name, parts.join(","))
-}
-
-/// Convert a ParsedElement to its source representation for error messages
-fn elem_to_source(elem: &RustParsedElement) -> String {
-    match elem {
-        RustParsedElement::Null => "null".to_string(),
-        RustParsedElement::Bool(b) => {
-            if *b {
-                "true".to_string()
-            } else {
-                "false".to_string()
-            }
-        }
-        RustParsedElement::Int(i) => i.to_string(),
-        RustParsedElement::Float(f) => {
-            let s = f.to_string();
-            if s.contains('.') {
-                s
-            } else {
-                format!("{}.0", s)
-            }
-        }
-        RustParsedElement::String(s) => s.clone(),
-        RustParsedElement::QuotedString(qs) => {
-            let q = match qs.quote {
-                lerna::Quote::Single => "'",
-                lerna::Quote::Double => "\"",
-            };
-            format!("{}{}{}", q, qs.text, q)
-        }
-        RustParsedElement::List(items) => {
-            let parts: Vec<_> = items.iter().map(elem_to_source).collect();
-            format!("[{}]", parts.join(","))
-        }
-        RustParsedElement::Dict(pairs) => {
-            let parts: Vec<_> = pairs
-                .iter()
-                .map(|(k, v)| format!("{}:{}", k, elem_to_source(v)))
-                .collect();
-            format!("{{{}}}", parts.join(","))
-        }
-    }
-}
-
-/// Convert a Python object to a ParsedElement
-fn py_to_parsed_element(
-    py: Python<'_>,
-    obj: &Bound<'_, PyAny>,
-) -> Result<RustParsedElement, String> {
-    // Check for None
+/// Convert the result of a Python function to a ParsedElement. Sweeps and containers stay Python objects.
+fn py_to_parsed_element(obj: &Bound<'_, PyAny>) -> PyResult<RustParsedElement> {
     if obj.is_none() {
-        return Ok(RustParsedElement::Null);
+        Ok(RustParsedElement::Null)
+    } else if obj.is_exact_instance_of::<PyBool>() {
+        Ok(RustParsedElement::Bool(obj.extract()?))
+    } else if obj.is_exact_instance_of::<PyInt>() {
+        Ok(match obj.extract() {
+            Ok(value) => RustParsedElement::Int(value),
+            Err(_) => RustParsedElement::BigInt(obj.str()?.to_string()),
+        })
+    } else if obj.is_exact_instance_of::<PyFloat>() {
+        Ok(RustParsedElement::Float(obj.extract()?))
+    } else if obj.is_exact_instance_of::<PyString>() {
+        Ok(RustParsedElement::String(obj.extract()?))
+    } else {
+        Ok(RustParsedElement::Object(opaque(obj)?))
     }
-
-    // Check for bool (before int, since bool is subclass of int in Python)
-    if let Ok(b) = obj.extract::<bool>() {
-        return Ok(RustParsedElement::Bool(b));
-    }
-
-    // Check for int
-    if let Ok(i) = obj.extract::<i64>() {
-        return Ok(RustParsedElement::Int(i));
-    }
-
-    // Check for float
-    if let Ok(f) = obj.extract::<f64>() {
-        return Ok(RustParsedElement::Float(f));
-    }
-
-    // Check for string
-    if let Ok(s) = obj.extract::<String>() {
-        return Ok(RustParsedElement::String(s));
-    }
-
-    // Check for QuotedString (our custom type)
-    if obj.hasattr("text").unwrap_or(false) && obj.hasattr("quote").unwrap_or(false) {
-        if let Ok(text) = obj.getattr("text").and_then(|t| t.extract::<String>()) {
-            // It's a QuotedString
-            let quote = if let Ok(q) = obj.getattr("quote").and_then(|q| q.extract::<String>()) {
-                match q.as_str() {
-                    "'" => lerna::Quote::Single,
-                    _ => lerna::Quote::Double,
-                }
-            } else {
-                lerna::Quote::Double
-            };
-            return Ok(RustParsedElement::QuotedString(lerna::QuotedString {
-                text,
-                quote,
-            }));
-        }
-    }
-
-    // Check for list
-    if let Ok(list) = obj.cast::<PyList>() {
-        let mut items = Vec::new();
-        for item in list.iter() {
-            items.push(py_to_parsed_element(py, &item)?);
-        }
-        return Ok(RustParsedElement::List(items));
-    }
-
-    // Check for dict
-    if let Ok(dict) = obj.cast::<PyDict>() {
-        let mut pairs = Vec::new();
-        for (k, v) in dict.iter() {
-            let key = k.extract::<String>().map_err(|e| e.to_string())?;
-            let val = py_to_parsed_element(py, &v)?;
-            pairs.push((key, val));
-        }
-        return Ok(RustParsedElement::Dict(pairs));
-    }
-
-    // Fallback: convert to string representation
-    if let Ok(s) = obj.str().and_then(|s| s.extract::<String>()) {
-        return Ok(RustParsedElement::String(s));
-    }
-
-    Err(format!(
-        "Cannot convert Python object to ParsedElement: {:?}",
-        obj
-    ))
 }
 
 /// Convert a ParsedElement to a Python object
@@ -298,6 +116,7 @@ fn parsed_element_to_py(py: Python<'_>, elem: &RustParsedElement) -> PyResult<Py
         RustParsedElement::Null => Ok(py.None()),
         RustParsedElement::Bool(b) => Ok(b.into_pyobject(py)?.to_owned().unbind().into_any()),
         RustParsedElement::Int(i) => Ok(i.into_pyobject(py)?.to_owned().unbind().into_any()),
+        RustParsedElement::BigInt(digits) => Ok(py.get_type::<PyInt>().call1((digits,))?.unbind()),
         RustParsedElement::Float(f) => Ok(f.into_pyobject(py)?.to_owned().unbind().into_any()),
         RustParsedElement::String(s) => Ok(s.into_pyobject(py)?.to_owned().unbind().into_any()),
         RustParsedElement::QuotedString(qs) => {
@@ -305,6 +124,11 @@ fn parsed_element_to_py(py: Python<'_>, elem: &RustParsedElement) -> PyResult<Py
             let py_qs: PyQuotedString = qs.clone().into();
             Ok(Py::new(py, py_qs)?.into_any())
         }
+        RustParsedElement::Object(object) => Ok(object
+            .value
+            .downcast_ref::<Py<PyAny>>()
+            .expect("the callback only returns Python objects")
+            .clone_ref(py)),
         RustParsedElement::List(items) => {
             let list = PyList::empty(py);
             for item in items {
@@ -315,7 +139,8 @@ fn parsed_element_to_py(py: Python<'_>, elem: &RustParsedElement) -> PyResult<Py
         RustParsedElement::Dict(pairs) => {
             let dict = PyDict::new(py);
             for (k, v) in pairs {
-                dict.set_item(k, parsed_element_to_py(py, v)?)?;
+                let key = parsed_element_to_py(py, &RustOverrideParser::dict_key(k))?;
+                dict.set_item(key, parsed_element_to_py(py, v)?)?;
             }
             Ok(dict.into_pyobject(py)?.to_owned().unbind().into_any())
         }
@@ -662,18 +487,15 @@ impl PyOverrideParser {
         dict.set_item("is_value_path", result.key.is_value_path)?;
 
         // Value type
-        let value_type = match &result.value {
-            Some(v) => match v.value_type() {
-                RustValueType::Element => "ELEMENT",
-                RustValueType::ChoiceSweep => "CHOICE_SWEEP",
-                RustValueType::GlobChoiceSweep => "GLOB_CHOICE_SWEEP",
-                RustValueType::SimpleChoiceSweep => "SIMPLE_CHOICE_SWEEP",
-                RustValueType::RangeSweep => "RANGE_SWEEP",
-                RustValueType::IntervalSweep => "INTERVAL_SWEEP",
-                RustValueType::ListExtension => "LIST_EXTENSION",
-            },
-            None => "ELEMENT",
-        };
+        let value_type = result.value.as_ref().map(|v| match v.value_type() {
+            RustValueType::Element => "ELEMENT",
+            RustValueType::ChoiceSweep => "CHOICE_SWEEP",
+            RustValueType::GlobChoiceSweep => "GLOB_CHOICE_SWEEP",
+            RustValueType::SimpleChoiceSweep => "SIMPLE_CHOICE_SWEEP",
+            RustValueType::RangeSweep => "RANGE_SWEEP",
+            RustValueType::IntervalSweep => "INTERVAL_SWEEP",
+            RustValueType::ListExtension => "LIST_EXTENSION",
+        });
         dict.set_item("value_type", value_type)?;
 
         // Value

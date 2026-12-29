@@ -1,10 +1,13 @@
 // Copyright (c) Facebook, Inc. and its affiliates. All Rights Reserved
 //! Override parser for configuration overrides.
 
+mod lexer;
+
 use crate::core::{
-    ChoiceSweep, IntervalSweep, Key, ListExtension, ListOperationType, Override, OverrideType,
-    OverrideValue, ParsedElement, Quote, QuotedString, RangeCast, RangeSweep,
+    ChoiceSweep, GlobChoiceSweep, IntervalSweep, Key, ListExtension, ListOperationType, Override,
+    OverrideType, OverrideValue, ParsedElement, Quote, QuotedString, RangeCast, RangeSweep,
 };
+use lexer::Token;
 use rand::seq::SliceRandom;
 use std::sync::Arc;
 
@@ -18,9 +21,7 @@ pub struct ParseError {
 impl std::fmt::Display for ParseError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // Don't add position prefix for errors that already have context
-        if self.message.starts_with("TypeError while evaluating")
-            || self.message.starts_with("ValueError while evaluating")
-        {
+        if self.message.contains("Error while evaluating '") {
             write!(f, "{}", self.message)
         } else {
             write!(
@@ -42,13 +43,14 @@ pub trait FunctionCallback: Send + Sync {
     /// Check if a function with this name is registered.
     fn has_function(&self, name: &str) -> bool;
 
-    /// Call a user-defined function with the given arguments.
+    /// Call a user-defined function with the given arguments. `source` is the text of the call.
     /// Returns the result as a ParsedElement, or an error message.
     fn call(
         &self,
         name: &str,
         args: Vec<ParsedElement>,
         kwargs: Vec<(String, ParsedElement)>,
+        source: &str,
     ) -> Result<ParsedElement, String>;
 }
 
@@ -152,6 +154,15 @@ impl OverrideParser {
             .collect()
     }
 
+    /// The value of a dict key, which has a type when it is a single token
+    pub fn dict_key(text: &str) -> ParsedElement {
+        let chars: Vec<char> = text.chars().collect();
+        match lexer::next(&chars) {
+            Some((token, len)) if len == chars.len() => token.value(&chars),
+            _ => ParsedElement::String(text.to_string()),
+        }
+    }
+
     fn parse_override(&mut self) -> ParseResult<Override> {
         self.skip_whitespace();
 
@@ -218,7 +229,6 @@ impl OverrideParser {
     }
 
     fn parse_key(&mut self) -> ParseResult<Key> {
-        let mut key = String::new();
         let mut package = None;
 
         // Check for package prefix (@pkg:)
@@ -254,26 +264,16 @@ impl OverrideParser {
 
         // Parse the key itself (can include dots and slashes)
         // For group overrides: group1/group2@package=value
-        while let Some(c) = self.peek() {
-            if c.is_alphanumeric() || c == '_' || c == '.' || c == '/' {
-                key.push(c);
-                self.advance();
-            } else if c == '@' && package.is_none() {
-                // Package suffix: group1/group2@pkg=value
-                self.advance();
-                let pkg = self.parse_package_name()?;
-                package = Some(pkg);
-                break;
-            } else {
-                break;
-            }
-        }
-
+        let key = self.parse_path(true);
         if key.is_empty() {
             return Err(ParseError {
                 message: "Expected key".to_string(),
                 position: self.pos,
             });
+        }
+        // `group@=value` puts the group in the global package
+        if package.is_none() && self.consume('@') {
+            package = Some(self.parse_path(false));
         }
 
         Ok(Key {
@@ -281,6 +281,29 @@ impl OverrideParser {
             package,
             is_value_path: false,
         })
+    }
+
+    /// Parse the names of a key or a package, separated by dots and, in a key, slashes.
+    /// A name can contain `-` and `$`, but `-` cannot start it and a group has no `$`.
+    fn parse_path(&mut self, is_key: bool) -> String {
+        let mut path = String::new();
+        // The first character of the current name
+        let mut first = None;
+        while let Some(c) = self.peek() {
+            match c {
+                '.' => first = None,
+                '/' if is_key && !path.contains('$') => first = None,
+                '-' | '$' if first.is_some_and(char::is_numeric) => break,
+                '-' if first.is_none() => break,
+                '$' if path.contains('/') => break,
+                '-' | '$' | '_' => first = first.or(Some(c)),
+                _ if c.is_alphanumeric() => first = first.or(Some(c)),
+                _ => break,
+            }
+            path.push(c);
+            self.advance();
+        }
+        path
     }
 
     /// Length of the value path at the current position, if there is one.
@@ -375,48 +398,45 @@ impl OverrideParser {
     }
 
     fn parse_package_name(&mut self) -> ParseResult<String> {
-        // Parse a package name which can include dots (e.g., "group1.pkg2")
-        let mut name = String::new();
-
-        while let Some(c) = self.peek() {
-            if c.is_alphanumeric() || c == '_' || c == '.' {
-                name.push(c);
-                self.advance();
-            } else {
-                break;
-            }
-        }
-
+        let name = self.parse_path(false);
         if name.is_empty() {
             return Err(ParseError {
                 message: "Expected package name".to_string(),
                 position: self.pos,
             });
         }
-
         Ok(name)
     }
 
     fn parse_identifier(&mut self) -> ParseResult<String> {
-        let mut ident = String::new();
-
-        while let Some(c) = self.peek() {
-            if c.is_alphanumeric() || c == '_' {
-                ident.push(c);
-                self.advance();
-            } else {
-                break;
+        match lexer::next(&self.input[self.pos..]) {
+            Some((Token::Id, len)) => {
+                let ident = self.input[self.pos..self.pos + len].iter().collect();
+                self.pos += len;
+                Ok(ident)
             }
-        }
-
-        if ident.is_empty() {
-            return Err(ParseError {
+            _ => Err(ParseError {
                 message: "Expected identifier".to_string(),
                 position: self.pos,
-            });
+            }),
         }
+    }
 
-        Ok(ident)
+    fn at_identifier(&self) -> bool {
+        matches!(lexer::next(&self.input[self.pos..]), Some((Token::Id, _)))
+    }
+
+    /// Whether an identifier followed by `next`, with optional whitespace, is at the current position
+    fn at_identifier_before(&self, next: char) -> bool {
+        match lexer::next(&self.input[self.pos..]) {
+            Some((Token::Id, len)) => {
+                self.input[self.pos + len..]
+                    .iter()
+                    .find(|c| !c.is_whitespace())
+                    == Some(&next)
+            }
+            _ => false,
+        }
     }
 
     fn parse_value(&mut self) -> ParseResult<OverrideValue> {
@@ -427,21 +447,17 @@ impl OverrideParser {
             return Ok(OverrideValue::Element(ParsedElement::String(String::new())));
         }
 
-        // Check if this starts with an identifier (might be a function call)
-        if let Some(c) = self.peek() {
-            if c.is_alphabetic() || c == '_' {
-                let start_pos = self.pos;
-                let ident = self.parse_identifier()?;
-                self.skip_whitespace();
-
-                // Check if this is a function call
-                if self.peek() == Some('(') {
-                    return self.parse_function_call(&ident);
-                }
-
-                // Not a function call, reset and continue
-                self.pos = start_pos;
+        // A function call that is not the first of several choices
+        if self.at_identifier_before('(') {
+            let start_pos = self.pos;
+            let ident = self.parse_identifier()?;
+            self.skip_whitespace();
+            let value = self.parse_function_call(&ident)?;
+            self.skip_whitespace();
+            if self.peek() != Some(',') {
+                return Ok(value);
             }
+            self.pos = start_pos;
         }
 
         // Check if this is a simple choice sweep (a,b,c without function call)
@@ -504,364 +520,54 @@ impl OverrideParser {
             Some('"') => self.parse_quoted_string(Quote::Double),
             Some('[') => self.parse_list(),
             Some('{') => self.parse_dict(),
-            Some('$') => self.parse_interpolation(),
-            Some(c) if c.is_numeric() || c == '-' || c == '+' => {
-                // Try number parsing, but fall back to unquoted value if it doesn't
-                // consume everything up to a delimiter (e.g., "1___0___" should be a string)
-                let saved_pos = self.pos;
-                let result = self.parse_number();
-
-                // Check if we stopped at a character that should be part of the value
-                if let Some(next) = self.peek() {
-                    if next.is_alphanumeric()
-                        || matches!(
-                            next,
-                            '_' | '-' | '/' | ':' | '*' | '?' | '$' | '%' | '+' | '@' | '|' | '\\'
-                        )
-                    {
-                        self.pos = saved_pos;
-                        return self.parse_unquoted_value();
-                    }
-                    // Also check for dot followed by an identifier char (e.g., "0.foo")
-                    if next == '.' && self.pos + 1 < self.input.len() {
-                        let after_dot = self.input[self.pos + 1];
-                        if after_dot.is_alphabetic() || after_dot == '_' {
-                            self.pos = saved_pos;
-                            return self.parse_unquoted_value();
-                        }
-                    }
-                    // Whitespace followed by more value content makes the whole thing a
-                    // string (e.g., "2026 year to date"), matching Hydra's primitive rule
-                    if next == ' ' || next == '\t' {
-                        let after_ws = self.input[self.pos..]
-                            .iter()
-                            .find(|&&ch| ch != ' ' && ch != '\t');
-                        if let Some(&after) = after_ws {
-                            if after.is_alphanumeric()
-                                || matches!(
-                                    after,
-                                    '_' | '-'
-                                        | '.'
-                                        | '/'
-                                        | ':'
-                                        | '*'
-                                        | '?'
-                                        | '$'
-                                        | '%'
-                                        | '+'
-                                        | '@'
-                                        | '|'
-                                        | '\\'
-                                )
-                            {
-                                self.pos = saved_pos;
-                                return self.parse_unquoted_value();
-                            }
-                        }
-                    }
-                }
-                result
-            }
-            Some(c) if c.is_alphabetic() || c == '_' => self.parse_identifier_or_function(),
-            _ => self.parse_unquoted_value(),
+            _ if self.at_identifier_before('(') => self.parse_function_element(),
+            _ => self.parse_primitive(),
         }
     }
 
-    /// Parse an interpolation like ${xyz} or ${now:%H-%M-%S}
-    /// OR a $BARE_VAR (non-interpolation, just passed through as string)
-    /// OR a $\{escaped\} which becomes a literal ${escaped}
-    fn parse_interpolation(&mut self) -> ParseResult<ParsedElement> {
-        let _start_pos = self.pos;
-
-        // Consume $
-        if !self.consume('$') {
-            return Err(ParseError {
-                message: "Expected '$'".to_string(),
-                position: self.pos,
-            });
-        }
-
-        // Check for { for actual interpolation
-        if !self.consume('{') {
-            // Not an interpolation - just $SOMETHING, treat as unquoted value
-            // Collect the rest as a string value
-            let mut value = String::from("$");
-            while let Some(c) = self.peek() {
-                // Handle backslash escapes
-                if c == '\\' {
-                    self.advance();
-                    if let Some(escaped) = self.peek() {
-                        value.push(escaped);
-                        self.advance();
-                    }
-                } else if c.is_alphanumeric() || c == '_' || c == '.' || c == '-' || c == ':' {
-                    value.push(c);
-                    self.advance();
-                } else {
-                    break;
-                }
-            }
-            return Ok(ParsedElement::String(value));
-        }
-
-        // Collect everything until the matching }
-        let mut depth = 1;
-        let mut content = String::new();
-
-        while depth > 0 {
-            match self.peek() {
-                None => {
-                    return Err(ParseError {
-                        message: "Unterminated interpolation".to_string(),
-                        position: self.pos,
-                    });
-                }
-                Some('{') => {
-                    depth += 1;
-                    content.push('{');
-                    self.advance();
-                }
-                Some('}') => {
-                    depth -= 1;
-                    if depth > 0 {
-                        content.push('}');
-                    }
-                    self.advance();
-                }
-                Some(c) => {
-                    content.push(c);
-                    self.advance();
-                }
-            }
-        }
-
-        // Return the full interpolation string including ${...}
-        Ok(ParsedElement::String(format!("${{{}}}", content)))
-    }
-
-    /// Parse an identifier that might be a function call
-    fn parse_identifier_or_function(&mut self) -> ParseResult<ParsedElement> {
+    /// Parse a function call where only an element is allowed
+    fn parse_function_element(&mut self) -> ParseResult<ParsedElement> {
         let start_pos = self.pos;
-        let mut ident = self.parse_identifier()?;
-
-        // Check if there are glob wildcards, interpolations, or other chars immediately after
-        // If so, continue collecting them as part of the value
-        while let Some(c) = self.peek() {
-            // Handle backslash - only escape special characters, preserve for Windows paths
-            if c == '\\' {
-                if self.pos + 1 < self.input.len() {
-                    let next = self.input[self.pos + 1];
-                    // Handle special escape sequences
-                    if next == 't' {
-                        // \t -> tab
-                        self.advance(); // consume backslash
-                        self.advance(); // consume 't'
-                        ident.push('\t');
-                    } else if next == 'n' {
-                        // \n -> newline
-                        self.advance();
-                        self.advance();
-                        ident.push('\n');
-                    } else if next == 'r' {
-                        // \r -> carriage return
-                        self.advance();
-                        self.advance();
-                        ident.push('\r');
-                    } else if next == '\t' {
-                        // Backslash + actual tab character -> just tab (escape stripped)
-                        self.advance();
-                        ident.push('\t');
-                        self.advance();
-                    } else if next == '\n' {
-                        // Backslash + actual newline -> just newline
-                        self.advance();
-                        ident.push('\n');
-                        self.advance();
-                    } else if next == '\r' {
-                        // Backslash + actual carriage return -> just CR
-                        self.advance();
-                        ident.push('\r');
-                        self.advance();
-                    } else if next == ' '
-                        || next == '='
-                        || next == ','
-                        || next == ':'
-                        || next == '['
-                        || next == ']'
-                        || next == '{'
-                        || next == '}'
-                        || next == '('
-                        || next == ')'
-                        || next == '\''
-                        || next == '"'
-                        || next == '\\'
-                    {
-                        // Escape sequence: consume backslash and take next char literally
-                        self.advance();
-                        ident.push(next);
-                        self.advance();
-                    } else {
-                        // Not a special escape - treat backslash as literal (Windows paths)
-                        ident.push(c);
-                        self.advance();
-                    }
-                } else {
-                    // Backslash at end of input - treat as literal
-                    ident.push(c);
-                    self.advance();
-                }
-            // Handle interpolation ${...} as part of the value
-            } else if c == '$' {
-                self.advance();
-                if self.peek() == Some('{') {
-                    // It's an interpolation - include it in the value
-                    ident.push('$');
-                    ident.push('{');
-                    self.advance();
-                    let mut depth = 1;
-                    while depth > 0 {
-                        match self.peek() {
-                            None => {
-                                return Err(ParseError {
-                                    message: "Unterminated interpolation".to_string(),
-                                    position: self.pos,
-                                });
-                            }
-                            Some('{') => {
-                                depth += 1;
-                                ident.push('{');
-                                self.advance();
-                            }
-                            Some('}') => {
-                                depth -= 1;
-                                ident.push('}');
-                                self.advance();
-                            }
-                            Some(ch) => {
-                                ident.push(ch);
-                                self.advance();
-                            }
-                        }
-                    }
-                } else {
-                    // It's a $BARE_VAR - include it in the value
-                    ident.push('$');
-                    while let Some(ch) = self.peek() {
-                        if ch.is_alphanumeric() || ch == '_' {
-                            ident.push(ch);
-                            self.advance();
-                        } else {
-                            break;
-                        }
-                    }
-                }
-            } else if c == '*'
-                || c == '?'
-                || c == '$'
-                || c == '%'
-                || c == '+'
-                || c == '@'
-                || c == '|'
-            {
-                ident.push(c);
-                self.advance();
-            } else if c.is_alphanumeric()
-                || c == '_'
-                || c == '-'
-                || c == '.'
-                || c == '/'
-                || c == ':'
-            {
-                // Continue collecting identifier-like characters (including : for URIs)
-                ident.push(c);
-                self.advance();
-            // Whitespace can be included if followed by more value chars (lookahead)
-            } else if (c == ' ' || c == '\t') && !ident.is_empty() {
-                // Look ahead to see if there's more value content after whitespace
-                let saved_pos = self.pos;
-                let mut temp_ws = String::new();
-                temp_ws.push(c);
-                self.advance();
-                // Collect all whitespace
-                while let Some(ws) = self.peek() {
-                    if ws == ' ' || ws == '\t' {
-                        temp_ws.push(ws);
-                        self.advance();
-                    } else {
-                        break;
-                    }
-                }
-                // Check if followed by more value content (not delimiter/bracket/paren)
-                if let Some(next) = self.peek() {
-                    if next.is_alphanumeric()
-                        || next == '_'
-                        || next == '-'
-                        || next == '.'
-                        || next == '/'
-                        || next == ':'
-                        || next == '*'
-                        || next == '?'
-                        || next == '$'
-                        || next == '%'
-                        || next == '+'
-                        || next == '@'
-                        || next == '|'
-                        || next == '\\'
-                    {
-                        ident.push_str(&temp_ws);
-                        // Don't advance - the while loop will handle the next char
-                    } else {
-                        // Not followed by value content, revert
-                        self.pos = saved_pos;
-                        break;
-                    }
-                } else {
-                    // End of input, revert whitespace
-                    self.pos = saved_pos;
-                    break;
-                }
-            } else {
-                break;
+        let ident = self.parse_identifier()?;
+        self.skip_whitespace();
+        match self.parse_function_call(&ident)? {
+            OverrideValue::Element(elem) => Ok(elem),
+            _ => {
+                self.pos = start_pos;
+                Err(ParseError {
+                    message: format!(
+                        "Function '{}' returns a sweep, which cannot be used here",
+                        ident
+                    ),
+                    position: self.pos,
+                })
             }
         }
+    }
 
-        self.skip_whitespace();
-
-        // Check if this is a function call
-        if self.peek() == Some('(') {
-            // This is a function call - but parse_element returns ParsedElement, not OverrideValue
-            // We need to handle this specially
-            let func_result = self.parse_function_call(&ident)?;
-
-            // Convert OverrideValue back to ParsedElement if it's a simple element
-            match func_result {
-                OverrideValue::Element(elem) => Ok(elem),
-                _ => {
-                    // For sweeps, we can't represent them as ParsedElement
-                    // This is a design limitation - function calls returning sweeps
-                    // need to be handled at the value level, not element level
-                    self.pos = start_pos;
-                    Err(ParseError {
-                        message: format!(
-                            "Function '{}' returns a sweep, which cannot be used here",
-                            ident
-                        ),
-                        position: self.pos,
-                    })
-                }
-            }
-        } else {
-            // Just an identifier - treat as string or special value
-            let lower = ident.to_lowercase();
-            match lower.as_str() {
-                "null" | "~" => Ok(ParsedElement::Null),
-                "true" | "yes" | "on" => Ok(ParsedElement::Bool(true)),
-                "false" | "no" | "off" => Ok(ParsedElement::Bool(false)),
-                "inf" => Ok(ParsedElement::Float(f64::INFINITY)),
-                "-inf" => Ok(ParsedElement::Float(f64::NEG_INFINITY)),
-                "nan" => Ok(ParsedElement::Float(f64::NAN)),
-                _ => Ok(ParsedElement::String(ident)),
-            }
+    /// Parse an unquoted value. A single token has a type, and several tokens are a string.
+    fn parse_primitive(&mut self) -> ParseResult<ParsedElement> {
+        let mut tokens = Vec::new();
+        while let Some((token, len)) = lexer::next(&self.input[self.pos..]) {
+            tokens.push((token, self.pos, self.pos + len));
+            self.pos += len;
+        }
+        if let Some((Token::Whitespace, start, _)) = tokens.last() {
+            self.pos = *start;
+            tokens.pop();
+        }
+        match tokens.as_slice() {
+            [] => Err(ParseError {
+                message: "Expected value".to_string(),
+                position: self.pos,
+            }),
+            [(token, start, end)] => Ok(token.value(&self.input[*start..*end])),
+            _ => Ok(ParsedElement::String(
+                tokens
+                    .iter()
+                    .map(|(token, start, end)| token.text(&self.input[*start..*end]))
+                    .collect(),
+            )),
         }
     }
 
@@ -1070,385 +776,64 @@ impl OverrideParser {
                     position: self.pos,
                 })
             }
-            Some(c) if c.is_numeric() || c == '-' || c == '+' => {
-                // Numeric key - parse number and return as string, but check for alphanumeric suffix
-                let saved_pos = self.pos;
-                let elem = self.parse_number()?;
-
-                // Check if there's more content that should be part of the key (e.g., "123id")
-                if let Some(next) = self.peek() {
-                    if next.is_alphanumeric() || next == '_' {
-                        // Fall back to unquoted key parsing
-                        self.pos = saved_pos;
-                        return self.parse_dict_key_unquoted();
-                    }
-                }
-
-                match elem {
-                    ParsedElement::Int(i) => Ok(i.to_string()),
-                    ParsedElement::Float(f) => Ok(f.to_string()),
-                    _ => unreachable!(),
-                }
-            }
             _ => self.parse_dict_key_unquoted(),
         }
     }
 
-    /// Parse an unquoted dict key that may contain whitespace and escaped characters
+    /// Parse an unquoted dict key, which ends at the first `:` that is not escaped.
+    /// Lerna also accepts characters that Hydra requires to be escaped, such as brackets.
     fn parse_dict_key_unquoted(&mut self) -> ParseResult<String> {
         let mut key = String::new();
-        let mut i = 0;
-
-        // Characters that can be escaped in dict keys
-        let escapable = ['\\', ':', '{', '}', '[', ']', '(', ')', '=', ',', ' ', '\t'];
-
-        // Collect characters until we find an unescaped ':' or end of dict
-        while let Some(c) = self.peek_at(i) {
-            if c == '\\' {
-                // Check if this is an escape sequence
-                if let Some(next) = self.peek_at(i + 1) {
-                    if escapable.contains(&next) {
-                        // Valid escape sequence - skip backslash, include next char
-                        i += 2;
-                        key.push(next);
-                    } else {
-                        // Not an escapable character - keep the backslash
-                        key.push(c);
-                        i += 1;
+        // Length of the key without trailing whitespace that is not escaped
+        let mut end = 0;
+        while let Some(c) = self.peek() {
+            if matches!(c, '}' | ',') {
+                break;
+            }
+            match lexer::next(&self.input[self.pos..]) {
+                Some((Token::Colon, _)) => break,
+                Some((token, len)) if token != Token::Interpolation => {
+                    key.push_str(&token.text(&self.input[self.pos..self.pos + len]));
+                    self.pos += len;
+                    if token != Token::Whitespace {
+                        end = key.len();
                     }
-                } else {
-                    break;
                 }
-            } else if c == ':' {
-                // End of key
-                break;
-            } else if c == '}' || c == ',' {
-                // Unexpected end - key is incomplete
-                break;
-            } else {
-                key.push(c);
-                i += 1;
+                _ => {
+                    key.push(c);
+                    self.advance();
+                    if !c.is_whitespace() {
+                        end = key.len();
+                    }
+                }
             }
         }
+        key.truncate(end);
 
-        // Trim trailing whitespace from key
-        let trimmed = key.trim_end().to_string();
-
-        // Advance the parser position by the number of characters consumed
-        for _ in 0..i {
-            self.advance();
-        }
-
-        // If we over-consumed due to trailing whitespace, we need to account for that
-        // The loop consumed `i` characters but the key after trim may be shorter
-        // We need to leave the trailing whitespace after the key for the parser to handle
-
-        if trimmed.is_empty() {
+        if key.is_empty() {
             return Err(ParseError {
                 message: "Expected dict key".to_string(),
                 position: self.pos,
             });
         }
 
-        Ok(trimmed)
-    }
-
-    fn parse_number(&mut self) -> ParseResult<ParsedElement> {
-        let _start_pos = self.pos;
-        let mut num_str = String::new();
-        let mut has_dot = false;
-        let mut has_exp = false;
-        let mut has_underscore = false;
-        let mut last_was_underscore = false;
-
-        // Handle sign
-        let sign_char = self.peek();
-        if let Some(c) = sign_char {
-            if c == '-' || c == '+' {
-                num_str.push(c);
-                self.advance();
-
-                // Check for +inf/-inf
-                if let Some(next) = self.peek() {
-                    if next == 'i' || next == 'I' {
-                        // Try to parse "inf"
-                        let saved = self.pos;
-                        let mut keyword = String::new();
-                        while let Some(ch) = self.peek() {
-                            if ch.is_alphabetic() {
-                                keyword.push(ch);
-                                self.advance();
-                            } else {
-                                break;
-                            }
-                        }
-                        if keyword.to_lowercase() == "inf" {
-                            if c == '+' {
-                                return Ok(ParsedElement::Float(f64::INFINITY));
-                            } else {
-                                return Ok(ParsedElement::Float(f64::NEG_INFINITY));
-                            }
-                        }
-                        // Not inf, restore
-                        self.pos = saved;
-                    }
-                }
-            }
-        }
-
-        while let Some(c) = self.peek() {
-            if c.is_numeric() {
-                num_str.push(c);
-                self.advance();
-                last_was_underscore = false;
-            } else if c == '_' {
-                // Python-style underscore in numbers (e.g., 10_000)
-                // Underscore must be between digits, not at start/end/consecutive
-                if num_str.is_empty() || last_was_underscore {
-                    // Invalid: starts with underscore or consecutive underscores
-                    break;
-                }
-                // Check next char is a digit
-                if self.pos + 1 < self.input.len() && self.input[self.pos + 1].is_numeric() {
-                    has_underscore = true;
-                    num_str.push(c);
-                    self.advance();
-                    last_was_underscore = true;
-                } else {
-                    // Underscore not followed by digit - stop
-                    break;
-                }
-            } else if c == '.' && !has_dot && !has_exp {
-                // Check if next char is a digit (to distinguish from key.subkey)
-                if self.pos + 1 < self.input.len() && self.input[self.pos + 1].is_numeric() {
-                    has_dot = true;
-                    num_str.push(c);
-                    self.advance();
-                    last_was_underscore = false;
-                } else {
-                    break;
-                }
-            } else if (c == 'e' || c == 'E') && !has_exp {
-                has_exp = true;
-                num_str.push(c);
-                self.advance();
-                last_was_underscore = false;
-                // Handle optional sign after exponent
-                if let Some(s) = self.peek() {
-                    if s == '-' || s == '+' {
-                        num_str.push(s);
-                        self.advance();
-                    }
-                }
-            } else {
-                break;
-            }
-        }
-
-        // Remove underscores for parsing
-        let parse_str = if has_underscore {
-            num_str.replace('_', "")
-        } else {
-            num_str.clone()
-        };
-
-        if has_dot || has_exp {
-            parse_str
-                .parse::<f64>()
-                .map(ParsedElement::Float)
-                .map_err(|_| ParseError {
-                    message: format!("Invalid float: {}", num_str),
-                    position: self.pos,
-                })
-        } else {
-            parse_str
-                .parse::<i64>()
-                .map(ParsedElement::Int)
-                .map_err(|_| ParseError {
-                    message: format!("Invalid integer: {}", num_str),
-                    position: self.pos,
-                })
-        }
-    }
-
-    fn parse_unquoted_value(&mut self) -> ParseResult<ParsedElement> {
-        let mut value = String::new();
-        let _start_pos = self.pos;
-
-        while let Some(c) = self.peek() {
-            // Handle backslash escapes - only escape special characters
-            // For Windows paths, treat backslash as literal unless followed by special chars
-            if c == '\\' {
-                if self.pos + 1 < self.input.len() {
-                    let next = self.input[self.pos + 1];
-                    // Handle special escape sequences
-                    if next == 't' {
-                        // \t -> tab
-                        self.advance(); // consume backslash
-                        self.advance(); // consume 't'
-                        value.push('\t');
-                    } else if next == 'n' {
-                        // \n -> newline
-                        self.advance();
-                        self.advance();
-                        value.push('\n');
-                    } else if next == 'r' {
-                        // \r -> carriage return
-                        self.advance();
-                        self.advance();
-                        value.push('\r');
-                    } else if next == '\t' {
-                        // Backslash + actual tab character -> just tab (escape stripped)
-                        self.advance();
-                        value.push('\t');
-                        self.advance();
-                    } else if next == '\n' {
-                        // Backslash + actual newline -> just newline
-                        self.advance();
-                        value.push('\n');
-                        self.advance();
-                    } else if next == '\r' {
-                        // Backslash + actual carriage return -> just CR
-                        self.advance();
-                        value.push('\r');
-                        self.advance();
-                    } else if next == ' '
-                        || next == '='
-                        || next == ','
-                        || next == ':'
-                        || next == '['
-                        || next == ']'
-                        || next == '{'
-                        || next == '}'
-                        || next == '('
-                        || next == ')'
-                        || next == '\''
-                        || next == '"'
-                        || next == '\\'
-                    {
-                        // Escape sequence: consume backslash and take next char literally
-                        self.advance();
-                        value.push(next);
-                        self.advance();
-                    } else {
-                        // Not a special escape - treat backslash as literal (Windows paths)
-                        value.push(c);
-                        self.advance();
-                    }
-                } else {
-                    // Backslash at end of input - treat as literal
-                    value.push(c);
-                    self.advance();
-                }
-            // Allow alphanumeric, underscore, dash, dot, slash, colon (for URIs), glob wildcards (*?), and special chars ($%+@|)
-            } else if c.is_alphanumeric()
-                || c == '_'
-                || c == '-'
-                || c == '.'
-                || c == '/'
-                || c == ':'
-                || c == '*'
-                || c == '?'
-                || c == '$'
-                || c == '%'
-                || c == '+'
-                || c == '@'
-                || c == '|'
-            {
-                value.push(c);
-                self.advance();
-            // Whitespace can be included if followed by more value chars (lookahead)
-            } else if (c == ' ' || c == '\t') && !value.is_empty() {
-                // Look ahead to see if there's more value content after whitespace
-                let saved_pos = self.pos;
-                let mut temp_ws = String::new();
-                temp_ws.push(c);
-                self.advance();
-                // Collect all whitespace
-                while let Some(ws) = self.peek() {
-                    if ws == ' ' || ws == '\t' {
-                        temp_ws.push(ws);
-                        self.advance();
-                    } else {
-                        break;
-                    }
-                }
-                // Check if followed by more value content (not delimiter/bracket/paren)
-                if let Some(next) = self.peek() {
-                    if next.is_alphanumeric()
-                        || next == '_'
-                        || next == '-'
-                        || next == '.'
-                        || next == '/'
-                        || next == ':'
-                        || next == '*'
-                        || next == '?'
-                        || next == '$'
-                        || next == '%'
-                        || next == '+'
-                        || next == '@'
-                        || next == '|'
-                        || next == '\\'
-                    {
-                        value.push_str(&temp_ws);
-                        // Don't advance - the while loop will handle the next char
-                    } else {
-                        // Not followed by value content, revert
-                        self.pos = saved_pos;
-                        break;
-                    }
-                } else {
-                    // End of input, revert whitespace
-                    self.pos = saved_pos;
-                    break;
-                }
-            } else {
-                break;
-            }
-        }
-
-        if value.is_empty() {
-            return Err(ParseError {
-                message: "Expected value".to_string(),
-                position: self.pos,
-            });
-        }
-
-        // Check for special values (case-insensitive)
-        let lower = value.to_lowercase();
-        match lower.as_str() {
-            "null" | "~" => Ok(ParsedElement::Null),
-            "true" | "yes" | "on" => Ok(ParsedElement::Bool(true)),
-            "false" | "no" | "off" => Ok(ParsedElement::Bool(false)),
-            "inf" => Ok(ParsedElement::Float(f64::INFINITY)),
-            "-inf" => Ok(ParsedElement::Float(f64::NEG_INFINITY)),
-            "nan" => Ok(ParsedElement::Float(f64::NAN)),
-            _ => Ok(ParsedElement::String(value)),
-        }
+        Ok(key)
     }
 
     /// Parse a function call like choice(a,b,c) or range(1,10)
     fn parse_function_call(&mut self, name: &str) -> ParseResult<OverrideValue> {
-        // Check if user has defined a function with this name FIRST (allows shadowing built-ins)
-        // But only if callback exists and has this function registered
-        let use_user_function = if let Some(callback) = &self.function_callback {
-            callback.has_function(name)
-        } else {
-            false
-        };
+        // User-defined functions shadow the built-in ones
+        if let Some(callback) = self.function_callback.clone() {
+            if callback.has_function(name) {
+                return self.parse_user_function_call(name, callback.as_ref());
+            }
+        }
 
         // For shuffle, sort, tag, and cast functions, use special parsing that allows sweep-returning functions as args
-        // But only if user hasn't shadowed them
-        if !use_user_function
-            && (name == "shuffle"
-                || name == "sort"
-                || name == "tag"
-                || name == "int"
-                || name == "float"
-                || name == "str"
-                || name == "bool"
-                || name == "json_str")
-        {
+        if matches!(
+            name,
+            "shuffle" | "sort" | "tag" | "int" | "float" | "str" | "bool" | "json_str"
+        ) {
             return self.parse_function_call_with_sweep_args(name);
         }
 
@@ -1473,7 +858,7 @@ impl OverrideParser {
                 // Check for keyword argument
                 let arg_start = self.pos;
                 if let Some(c) = self.peek() {
-                    if c.is_alphabetic() {
+                    if c.is_alphabetic() && self.at_identifier() {
                         let ident = self.parse_identifier()?;
                         self.skip_whitespace();
                         if self.consume('=') {
@@ -1532,23 +917,6 @@ impl OverrideParser {
             });
         }
 
-        // Handle different functions
-        // First, check if user has defined a function with this name (allows shadowing built-ins)
-        if let Some(callback) = &self.function_callback {
-            if callback.has_function(name) {
-                match callback.call(name, args, kwargs) {
-                    Ok(result) => return Ok(OverrideValue::Element(result)),
-                    Err(e) => {
-                        return Err(ParseError {
-                            message: e,
-                            position: self.pos,
-                        })
-                    }
-                }
-            }
-        }
-
-        // Fall back to built-in functions
         match name {
             "choice" => self.build_choice_sweep(args),
             "range" => self.build_range_sweep(args, &kwargs),
@@ -1628,6 +996,56 @@ impl OverrideParser {
         }
     }
 
+    /// Parse the arguments of a user-defined function and call it
+    fn parse_user_function_call(
+        &mut self,
+        name: &str,
+        callback: &dyn FunctionCallback,
+    ) -> ParseResult<OverrideValue> {
+        let start = self.pos;
+        self.consume('(');
+        self.skip_whitespace();
+
+        let mut args = Vec::new();
+        let mut kwargs = Vec::new();
+        while self.peek() != Some(')') {
+            let is_first = args.is_empty() && kwargs.is_empty();
+            if !is_first || self.peek().is_none() {
+                if !self.consume(',') {
+                    return Err(ParseError {
+                        message: "Expected ',' or ')' in function arguments".to_string(),
+                        position: self.pos,
+                    });
+                }
+                self.skip_whitespace();
+            }
+            if self.at_identifier_before('=') {
+                let key = self.parse_identifier()?;
+                self.skip_whitespace();
+                self.consume('=');
+                kwargs.push((key, self.parse_element()?));
+            } else if kwargs.is_empty() {
+                args.push(self.parse_element()?);
+            } else {
+                return Err(ParseError {
+                    message: "positional argument follows keyword argument".to_string(),
+                    position: self.pos,
+                });
+            }
+            self.skip_whitespace();
+        }
+        self.advance();
+
+        let source: String = self.input[start..self.pos].iter().collect();
+        callback
+            .call(name, args, kwargs, &format!("{name}{source}"))
+            .map(OverrideValue::Element)
+            .map_err(|message| ParseError {
+                message,
+                position: self.pos,
+            })
+    }
+
     /// Parse a function call that can accept sweep-returning functions as arguments
     fn parse_function_call_with_sweep_args(&mut self, name: &str) -> ParseResult<OverrideValue> {
         let call_start = self.pos;
@@ -1654,7 +1072,7 @@ impl OverrideParser {
                 // Check for keyword argument
                 let arg_start = self.pos;
                 if let Some(c) = self.peek() {
-                    if c.is_alphabetic() {
+                    if c.is_alphabetic() && self.at_identifier() {
                         let ident = self.parse_identifier()?;
                         self.skip_whitespace();
                         if self.consume('=') {
@@ -1662,7 +1080,7 @@ impl OverrideParser {
                             self.skip_whitespace();
                             // Check if the value is a sweep-returning function
                             if let Some(next_c) = self.peek() {
-                                if next_c.is_alphabetic() {
+                                if next_c.is_alphabetic() && self.at_identifier() {
                                     let inner_start = self.pos;
                                     let inner_ident = self.parse_identifier()?;
                                     self.skip_whitespace();
@@ -1929,13 +1347,14 @@ impl OverrideParser {
                         let last_type = match args.last() {
                             None | Some(ParsedElement::Null) => "NoneType",
                             Some(ParsedElement::Bool(_)) => "bool",
-                            Some(ParsedElement::Int(_)) => "int",
+                            Some(ParsedElement::Int(_) | ParsedElement::BigInt(_)) => "int",
                             Some(ParsedElement::Float(_)) => "float",
                             Some(ParsedElement::String(_) | ParsedElement::QuotedString(_)) => {
                                 "str"
                             }
                             Some(ParsedElement::List(_)) => "list",
                             Some(ParsedElement::Dict(_)) => "dict",
+                            Some(ParsedElement::Object(object)) => &object.type_name,
                         };
                         Err(ParseError {
                             message: format!(
@@ -2289,21 +1708,11 @@ impl OverrideParser {
             .transpose()?
             .unwrap_or_default();
 
-        // Return as a special element - glob needs custom handling
-        Ok(OverrideValue::Element(ParsedElement::Dict(vec![
-            (
-                "_type".to_string(),
-                ParsedElement::String("glob".to_string()),
-            ),
-            (
-                "include".to_string(),
-                ParsedElement::List(include.into_iter().map(ParsedElement::String).collect()),
-            ),
-            (
-                "exclude".to_string(),
-                ParsedElement::List(exclude.into_iter().map(ParsedElement::String).collect()),
-            ),
-        ])))
+        Ok(OverrideValue::GlobChoiceSweep(GlobChoiceSweep {
+            include,
+            exclude,
+            ..Default::default()
+        }))
     }
 
     fn build_tagged_sweep(&self, args: Vec<ParsedElement>) -> ParseResult<OverrideValue> {
@@ -2740,6 +2149,7 @@ impl OverrideParser {
     fn elem_to_source(elem: &ParsedElement) -> String {
         match elem {
             ParsedElement::Int(i) => i.to_string(),
+            ParsedElement::BigInt(digits) => digits.clone(),
             ParsedElement::Float(f) => {
                 if f.is_nan() {
                     "nan".to_string()
@@ -2762,6 +2172,7 @@ impl OverrideParser {
             ParsedElement::String(s) => s.clone(),
             ParsedElement::QuotedString(qs) => format!("'{}'", qs.text),
             ParsedElement::Null => "null".to_string(),
+            ParsedElement::Object(object) => format!("{object:?}"),
             ParsedElement::List(items) => {
                 let parts: Vec<_> = items.iter().map(Self::elem_to_source).collect();
                 format!("[{}]", parts.join(","))
@@ -2861,10 +2272,16 @@ impl OverrideParser {
     }
 
     fn apply_cast(&self, cast_type: &str, elem: ParsedElement) -> ParseResult<ParsedElement> {
+        if let ParsedElement::Object(object) = &elem {
+            return Err(ParseError {
+                message: format!("{}() cannot be applied to {}", cast_type, object.type_name),
+                position: self.pos,
+            });
+        }
         match cast_type {
             "int" => {
                 match &elem {
-                    ParsedElement::Int(i) => Ok(ParsedElement::Int(*i)),
+                    ParsedElement::Int(_) | ParsedElement::BigInt(_) => Ok(elem.clone()),
                     ParsedElement::Float(f) => {
                         if f.is_infinite() {
                             Err(ParseError {
@@ -2877,7 +2294,12 @@ impl OverrideParser {
                                 position: self.pos,
                             })
                         } else {
-                            Ok(ParsedElement::Int(*f as i64))
+                            let whole = f.trunc();
+                            if whole.abs() < i64::MAX as f64 {
+                                Ok(ParsedElement::Int(whole as i64))
+                            } else {
+                                Ok(ParsedElement::BigInt(format!("{whole:.0}")))
+                            }
                         }
                     }
                     ParsedElement::String(s)
@@ -2940,11 +2362,15 @@ impl OverrideParser {
                         })
                     }
                     ParsedElement::Null => Ok(ParsedElement::Null),
+                    ParsedElement::Object(_) => unreachable!("rejected above"),
                 }
             }
             "float" => {
                 match &elem {
                     ParsedElement::Int(i) => Ok(ParsedElement::Float(*i as f64)),
+                    ParsedElement::BigInt(_) => Ok(ParsedElement::Float(
+                        elem.as_float().unwrap_or(f64::INFINITY),
+                    )),
                     ParsedElement::Float(f) => Ok(ParsedElement::Float(*f)),
                     ParsedElement::String(s)
                     | ParsedElement::QuotedString(QuotedString { text: s, .. }) => {
@@ -3007,11 +2433,13 @@ impl OverrideParser {
                         })
                     }
                     ParsedElement::Null => Ok(ParsedElement::Null),
+                    ParsedElement::Object(_) => unreachable!("rejected above"),
                 }
             }
             "str" => {
                 match &elem {
                     ParsedElement::Int(i) => Ok(ParsedElement::String(i.to_string())),
+                    ParsedElement::BigInt(digits) => Ok(ParsedElement::String(digits.clone())),
                     ParsedElement::Float(f) => {
                         // Handle special cases: nan, inf, -inf
                         if f.is_nan() {
@@ -3037,6 +2465,7 @@ impl OverrideParser {
                         if *b { "true" } else { "false" }.to_string(),
                     )),
                     ParsedElement::Null => Ok(ParsedElement::String("null".to_string())),
+                    ParsedElement::Object(_) => unreachable!("rejected above"),
                     ParsedElement::List(items) => {
                         // Apply str cast to each element
                         let converted: Result<Vec<_>, _> = items
@@ -3061,6 +2490,7 @@ impl OverrideParser {
                 match &elem {
                     ParsedElement::Bool(b) => Ok(ParsedElement::Bool(*b)),
                     ParsedElement::Int(i) => Ok(ParsedElement::Bool(*i != 0)),
+                    ParsedElement::BigInt(_) => Ok(ParsedElement::Bool(true)),
                     ParsedElement::Float(f) => Ok(ParsedElement::Bool(*f != 0.0)),
                     ParsedElement::String(s)
                     | ParsedElement::QuotedString(QuotedString { text: s, .. }) => {
@@ -3123,12 +2553,14 @@ impl OverrideParser {
                         })
                     }
                     ParsedElement::Null => Ok(ParsedElement::Null),
+                    ParsedElement::Object(_) => unreachable!("rejected above"),
                 }
             }
             "json_str" => {
                 // Convert element to JSON string representation
                 match &elem {
                     ParsedElement::Int(i) => Ok(ParsedElement::String(i.to_string())),
+                    ParsedElement::BigInt(digits) => Ok(ParsedElement::String(digits.clone())),
                     ParsedElement::Float(f) => {
                         // Format float specially - inf/nan as Infinity/NaN
                         if f.is_infinite() {
@@ -3164,6 +2596,7 @@ impl OverrideParser {
                         if *b { "true" } else { "false" }.to_string(),
                     )),
                     ParsedElement::Null => Ok(ParsedElement::String("null".to_string())),
+                    ParsedElement::Object(_) => unreachable!("rejected above"),
                     ParsedElement::List(items) => {
                         // Convert list to JSON array
                         let parts: Result<Vec<_>, _> = items
@@ -3246,10 +2679,6 @@ impl OverrideParser {
     // Helper methods
     fn peek(&self) -> Option<char> {
         self.input.get(self.pos).copied()
-    }
-
-    fn peek_at(&self, offset: usize) -> Option<char> {
-        self.input.get(self.pos + offset).copied()
     }
 
     fn current(&self) -> char {

@@ -28,7 +28,8 @@ chdir_hydra_root()
             "+key=sort()",
             [
                 """Error when parsing index: 1, string: +key=sort() out of [""",
-                "sort() requires at least 1 argument",
+                """Error parsing override '+key=sort()'
+ValueError while evaluating 'sort()': empty sort input""",
             ],
             id="empty_sort",
         ),
@@ -36,7 +37,8 @@ chdir_hydra_root()
             "key=sort(interval(1,10))",
             [
                 """Error when parsing index: 1, string: key=sort(interval(1,10)) out of [""",
-                "Function 'interval' returns a sweep, which cannot be used here",
+                """Error parsing override 'key=sort(interval(1,10))'
+TypeError while evaluating 'sort(interval(1,10))': mismatch type argument args[0]""",
             ],
             id="sort_interval",
         ),
@@ -44,7 +46,8 @@ chdir_hydra_root()
             "+key=choice()",
             [
                 """Error when parsing index: 1, string: +key=choice() out of [""",
-                "choice() requires at least one argument",
+                """Error parsing override '+key=choice()'
+ValueError while evaluating 'choice()': empty choice is not legal""",
             ],
             id="empty choice",
         ),
@@ -68,7 +71,8 @@ chdir_hydra_root()
             ["+key=choice(choice(a,b))", "-m"],
             [
                 """Error when parsing index: 1, string: +key=choice(choice(a,b)) out of [""",
-                "Function 'choice' returns a sweep, which cannot be used here",
+                """Error parsing override '+key=choice(choice(a,b))'
+ValueError while evaluating 'choice(choice(a,b))': nesting choices is not supported""",
             ],
             id="nested_choice",
         ),

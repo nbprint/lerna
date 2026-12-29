@@ -114,6 +114,7 @@ fn element_to_string(elem: &ParsedElement) -> String {
         ParsedElement::Null => "null".to_string(),
         ParsedElement::Bool(b) => b.to_string(),
         ParsedElement::Int(i) => i.to_string(),
+        ParsedElement::BigInt(digits) => digits.clone(),
         ParsedElement::Float(f) => f.to_string(),
         ParsedElement::String(s) => s.clone(),
         ParsedElement::QuotedString(qs) => {
@@ -123,6 +124,7 @@ fn element_to_string(elem: &ParsedElement) -> String {
             };
             format!("{}{}{}", quote, qs.text, quote)
         }
+        ParsedElement::Object(object) => format!("{object:?}"),
         ParsedElement::List(items) => {
             let inner: Vec<String> = items.iter().map(element_to_string).collect();
             format!("[{}]", inner.join(","))
