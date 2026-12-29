@@ -3,7 +3,7 @@ from typing import Any, Dict, List, Optional
 
 from lerna.core.object_type import ObjectType
 from lerna.plugins.config_source import ConfigLoadError, ConfigResult, ConfigSource
-from omegaconf import OmegaConf
+from lerna.omegaconf import OmegaConf
 
 
 class ConfigSourceExample(ConfigSource):

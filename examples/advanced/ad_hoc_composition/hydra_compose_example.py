@@ -1,7 +1,6 @@
 # Copyright (c) Facebook, Inc. and its affiliates. All Rights Reserved
-from omegaconf import OmegaConf
-
 from lerna import compose, initialize
+from lerna.omegaconf import OmegaConf
 
 if __name__ == "__main__":
     # initialize the Hydra subsystem.

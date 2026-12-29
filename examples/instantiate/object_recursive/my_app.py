@@ -1,9 +1,8 @@
 # Copyright (c) Facebook, Inc. and its affiliates. All Rights Reserved
 from typing import List
 
-from omegaconf import DictConfig
-
 import lerna
+from lerna.omegaconf import DictConfig
 from lerna.utils import execution_whitelist, instantiate
 
 

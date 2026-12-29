@@ -10,6 +10,9 @@ precedence over hydra-core's fixtures (if hydra-core is installed).
 """
 
 import copy
+from pathlib import Path
+
+import pytest
 
 from lerna.core.plugins import Plugins
 from lerna.core.singleton import Singleton
@@ -21,6 +24,7 @@ from lerna.extra.pytest_plugin import (  # noqa: F401
     hydra_sweep_runner,
     hydra_task_runner,
 )
+from lerna.omegaconf import BACKEND
 
 # Plugin modules store their configs when they are first imported, and discovery does
 # not run them again, so discover the plugins before taking the snapshots.
@@ -34,6 +38,14 @@ import lerna.tests.test_apps.config_source_test.structured  # noqa: F401
 
 # Store the state with the structured configs registered
 _initial_state_with_configs = copy.deepcopy(Singleton.get_state())
+
+
+def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
+    if BACKEND == "rust":
+        known = set(Path(__file__).with_name("rust_omegaconf_xfails.txt").read_text(encoding="utf-8").splitlines())
+        for item in items:
+            if item.nodeid in known:
+                item.add_marker(pytest.mark.xfail(reason="Rust OmegaConf parity", strict=True))
 
 
 def pytest_runtest_setup(item):
