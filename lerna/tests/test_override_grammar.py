@@ -6,7 +6,7 @@ import warnings
 from math import isnan
 from typing import Any
 
-from pytest import importorskip, mark, param, raises
+from pytest import importorskip, mark, param, raises, warns
 
 from lerna.core.override_parser.overrides_parser import OverridesParser
 from lerna.core.override_parser.types import Override, QuotedString, ValueType
@@ -15,6 +15,13 @@ from lerna.errors import OverrideParseException
 
 def parse(line: str) -> Override:
     return OverridesParser.create().parse_overrides([line])[0]
+
+
+@mark.parametrize("name", ["json_str", "extend_list"])
+def test_deprecated_override_function(name: str) -> None:
+    with warns(UserWarning, match=rf"{name}\(\.\.\.\) is deprecated and will be removed in Hydra 1\.5") as caught:
+        parse(f"key={name}(1)")
+    assert len(caught) == 1
 
 
 @mark.parametrize(
@@ -76,7 +83,7 @@ def test_invalid_keys(line: str) -> None:
         ("int(1.9)", 1),
         ("str(.5)", "0.5"),
         ("str(1e-5)", "1e-05"),
-        ("""json_str('a"b')""", '"a\\"b"'),
+        param("""json_str('a"b')""", '"a\\"b"', marks=mark.filterwarnings("ignore:json_str")),
         ("{type: range_sweep}", {"type": "range_sweep"}),
     ],
 )

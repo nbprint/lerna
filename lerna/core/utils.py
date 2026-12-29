@@ -200,9 +200,6 @@ def _run_job(
 
         _chdir = hydra_cfg.hydra.job.chdir
 
-        if _chdir is None:
-            _chdir = False
-
         if _chdir:
             os.chdir(output_dir)
             ret.working_dir = output_dir

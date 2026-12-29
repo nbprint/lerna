@@ -3,6 +3,7 @@ import builtins
 import math
 import re
 from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import dataclass
 from itertools import islice
 from typing import Any
@@ -11,7 +12,7 @@ try:
     from _pytest.python_api import RaisesContext
 except ImportError:
     from _pytest.raises import RaisesExc as RaisesContext  # type: ignore
-from pytest import MonkeyPatch, mark, param, raises
+from pytest import MonkeyPatch, mark, param, raises, warns
 
 from lerna._internal.grammar import grammar_functions
 from lerna._internal.grammar.functions import Functions
@@ -198,7 +199,8 @@ def test_value(value: str, expected: Any) -> None:
         with expected:
             parse_rule(value, "value")
     else:
-        ret = parse_rule(value, "value")
+        with warns(UserWarning, match="extend_list") if value.startswith("extend_list(") else nullcontext():
+            ret = parse_rule(value, "value")
         assert ret == expected
 
 
@@ -1024,7 +1026,8 @@ def test_list_extend_override(
     expected_value: Any,
 ) -> None:
     line = value
-    ret = parse_rule(line, "override")
+    with warns(UserWarning, match="extend_list"):
+        ret = parse_rule(line, "override")
     # extend_list defaults to APPEND list_operation
     from lerna.core.override_parser.types import ListOperationType
 
@@ -1839,12 +1842,13 @@ def test_cast_conversions(value: Any, expected_value: Any) -> None:
     for field in ("int", "float", "bool", "str", "json_str"):
         cast_str = f"{field}({value})"
         expected = getattr(expected_value, field)
-        if isinstance(expected, RaisesContext):
-            with expected:
-                parser.parse_rule(cast_str, "function")
-        else:
-            result = parser.parse_rule(cast_str, "function")
-            assert eq(result, expected), f"{field} cast result mismatch"
+        with warns(UserWarning, match="json_str") if field == "json_str" else nullcontext():
+            if isinstance(expected, RaisesContext):
+                with expected:
+                    parser.parse_rule(cast_str, "function")
+            else:
+                result = parser.parse_rule(cast_str, "function")
+                assert eq(result, expected), f"{field} cast result mismatch"
 
 
 @mark.parametrize("cast", [int, float])
