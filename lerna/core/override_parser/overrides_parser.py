@@ -14,6 +14,7 @@ import functools
 import sys
 from typing import Any
 
+from lerna._internal.deprecation_warning import deprecation_warning
 from lerna._internal.grammar import grammar_functions
 from lerna._internal.grammar.functions import Functions
 from lerna._internal.omegaconf_compat import _HAS_ESCAPED_KEYS
@@ -306,6 +307,10 @@ def _rust_dict_to_override(
     elif isinstance(raw_value, ListExtensionOverrideValue):
         if override_type != OverrideType.CHANGE:
             raise OverrideParseException(override=data.get("input_line", ""), message="Trying to use override symbols when extending a list")
+        deprecation_warning(
+            "extend_list(...) is deprecated and will be removed in Hydra 1.5. See https://github.com/hydra-ecosystem/hydra/issues/3200",
+            stacklevel=2,
+        )
         value = raw_value.values
         override_type = OverrideType.EXTEND_LIST
         value_type = ValueType.ELEMENT

@@ -39,7 +39,7 @@ pub fn expand_sweeps(overrides: &[Override]) -> Vec<Vec<String>> {
 
                 let mut choices = Vec::new();
                 let mut current = start;
-                while current < stop {
+                while (step > 0.0 && current < stop) || (step < 0.0 && current > stop) {
                     match rs.casts.last() {
                         Some(RangeCast::Int) => {
                             choices.push(format!("{}={}", key, current.trunc() as i64));
@@ -58,7 +58,11 @@ pub fn expand_sweeps(overrides: &[Override]) -> Vec<Vec<String>> {
                         }
                         None => choices.push(format!("{}={}", key, current)),
                     }
-                    current += step;
+                    let next = current + step;
+                    if next == current {
+                        break;
+                    }
+                    current = next;
                 }
                 dimensions.push(choices);
             }
@@ -161,10 +165,11 @@ pub fn expand_simple_sweeps(overrides: &[&str]) -> Vec<Vec<String>> {
                 let stop: i64 = parts.get(1).and_then(|s| s.parse().ok()).unwrap_or(10);
                 let step: i64 = parts.get(2).and_then(|s| s.parse().ok()).unwrap_or(1);
 
-                let choices: Vec<String> = (start..stop)
-                    .step_by(step.max(1) as usize)
-                    .map(|v| format!("{}={}", key, v))
-                    .collect();
+                let choices: Vec<String> =
+                    std::iter::successors(Some(start), |v| v.checked_add(step))
+                        .take_while(|&v| (step > 0 && v < stop) || (step < 0 && v > stop))
+                        .map(|v| format!("{}={}", key, v))
+                        .collect();
                 dimensions.push(choices);
             } else if value.contains(',') && !value.starts_with('[') && !value.starts_with('{') {
                 // Simple choice sweep: a=1,2,3
@@ -211,6 +216,20 @@ mod tests {
         assert_eq!(result[0], vec!["x=1".to_string()]);
         assert_eq!(result[1], vec!["x=2".to_string()]);
         assert_eq!(result[2], vec!["x=3".to_string()]);
+    }
+
+    #[test]
+    fn test_descending_range() {
+        let line = "x=range(5,0,-2)";
+        let expected = vec![vec!["x=5"], vec!["x=3"], vec!["x=1"]];
+        assert_eq!(expand_simple_sweeps(&[line]), expected);
+        let parsed = crate::parser::OverrideParser::parse(line).unwrap();
+        assert_eq!(expand_sweeps(&[parsed]), expected);
+
+        let empty = "x=range(0,5,-1)";
+        assert!(expand_simple_sweeps(&[empty]).is_empty());
+        let parsed = crate::parser::OverrideParser::parse(empty).unwrap();
+        assert!(expand_sweeps(&[parsed]).is_empty());
     }
 
     #[test]

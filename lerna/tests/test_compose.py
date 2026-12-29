@@ -39,6 +39,13 @@ from lerna.types import RunMode
 chdir_hydra_root()
 
 
+def test_job_chdir_defaults_to_false_and_rejects_null() -> None:
+    with initialize(config_path=None):
+        assert compose(return_hydra_config=True).hydra.job.chdir is False
+        with raises(ConfigCompositionException, match=r"hydra\.job\.chdir"):
+            compose(overrides=["hydra.job.chdir=null"])
+
+
 @fixture
 def initialize_hydra(config_path: str | None) -> Any:
     init = None
@@ -712,7 +719,8 @@ def test_extending_list(hydra_restore_singletons: Any, overrides: list[str], exp
     ConfigStore.instance().store(name="config", node=Config)
 
     if isinstance(expected, dict):
-        cfg = compose(config_name="config", overrides=overrides)
+        with warns(UserWarning, match="extend_list"):
+            cfg = compose(config_name="config", overrides=overrides)
         assert cfg == expected
     else:
         with expected:

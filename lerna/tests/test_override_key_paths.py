@@ -5,7 +5,7 @@ import re
 from pathlib import Path
 from typing import Any
 
-from pytest import mark, param, raises
+from pytest import mark, param, raises, warns
 
 from lerna import compose, initialize
 from lerna._internal.config_loader_impl import ConfigLoaderImpl
@@ -161,7 +161,7 @@ def test_searchpath_list_extension(hydra_restore_singletons: Any, tmp_path: Path
     ConfigStore.instance().store(name="extended_searchpath", node={"defaults": ["extra"]})
     path = "file://" + tmp_path.as_posix()
     override = f"{key}=extend_list('{path}')"
-    with initialize(config_path=None):
+    with initialize(config_path=None), warns(UserWarning, match="extend_list"):
         cfg = compose(
             config_name="extended_searchpath",
             overrides=[override],
