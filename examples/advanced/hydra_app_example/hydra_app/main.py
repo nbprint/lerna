@@ -1,9 +1,8 @@
 # Copyright (c) Facebook, Inc. and its affiliates. All Rights Reserved
 from typing import Any
 
-from omegaconf import DictConfig
-
 import lerna
+from lerna.omegaconf import DictConfig
 
 
 def add(app_cfg: DictConfig, key1: str, key2: str) -> Any:

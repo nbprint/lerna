@@ -2,10 +2,10 @@
 from dataclasses import dataclass
 
 import database_lib
-from omegaconf import MISSING, OmegaConf
 
 import lerna
 from lerna.core.config_store import ConfigStore
+from lerna.omegaconf import MISSING, OmegaConf
 
 
 @dataclass

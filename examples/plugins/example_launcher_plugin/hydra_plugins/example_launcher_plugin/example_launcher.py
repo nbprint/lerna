@@ -17,7 +17,7 @@ from lerna.core.utils import (
 )
 from lerna.plugins.launcher import Launcher
 from lerna.types import TaskFunction
-from omegaconf import DictConfig, open_dict
+from lerna.omegaconf import DictConfig, open_dict
 
 # IMPORTANT:
 # If your plugin imports any module that takes more than a fraction of a second to import,

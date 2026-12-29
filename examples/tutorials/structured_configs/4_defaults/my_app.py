@@ -2,10 +2,9 @@
 from dataclasses import dataclass, field
 from typing import Any, List
 
-from omegaconf import MISSING, OmegaConf  # Do not confuse with dataclass.MISSING
-
 import lerna
 from lerna.core.config_store import ConfigStore
+from lerna.omegaconf import MISSING, OmegaConf  # Do not confuse with dataclass.MISSING
 
 
 @dataclass

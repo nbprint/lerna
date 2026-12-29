@@ -3,9 +3,9 @@ import time
 from typing import List, Tuple
 
 import ray
-from omegaconf import DictConfig, OmegaConf
 
 import lerna
+from lerna.omegaconf import DictConfig, OmegaConf
 
 
 @ray.remote  # type: ignore

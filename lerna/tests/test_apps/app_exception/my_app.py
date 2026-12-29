@@ -1,7 +1,7 @@
 # Copyright (c) Facebook, Inc. and its affiliates. All Rights Reserved  # ruff: noqa: B018
-from omegaconf import DictConfig
 
 import lerna
+from lerna.omegaconf import DictConfig
 
 
 @lerna.main()

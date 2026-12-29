@@ -1,8 +1,8 @@
 # Copyright (c) Facebook, Inc. and its affiliates. All Rights Reserved
-from omegaconf import DictConfig, MissingMandatoryValue, open_dict
 from pytest import raises
 
 import lerna
+from lerna.omegaconf import DictConfig, MissingMandatoryValue, open_dict
 
 
 @lerna.main(config_path=".", config_name="config")

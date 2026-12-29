@@ -1,9 +1,8 @@
 # Copyright (c) Facebook, Inc. and its affiliates. All Rights Reserved
 import os
 
-from omegaconf import DictConfig
-
 import lerna
+from lerna.omegaconf import DictConfig
 from lerna.utils import get_original_cwd, to_absolute_path
 
 

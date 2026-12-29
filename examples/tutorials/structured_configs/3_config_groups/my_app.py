@@ -2,10 +2,9 @@
 from dataclasses import dataclass
 from typing import Any
 
-from omegaconf import OmegaConf
-
 import lerna
 from lerna.core.config_store import ConfigStore
+from lerna.omegaconf import OmegaConf
 
 
 @dataclass

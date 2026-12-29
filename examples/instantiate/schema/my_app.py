@@ -2,10 +2,9 @@
 from dataclasses import dataclass, field
 from typing import Any, List
 
-from omegaconf import MISSING
-
 import lerna
 from lerna.core.config_store import ConfigStore
+from lerna.omegaconf import MISSING
 from lerna.utils import execution_whitelist, instantiate
 
 

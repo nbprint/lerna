@@ -13,7 +13,7 @@ from lerna.core.plugins import Plugins
 from lerna.plugins.launcher import Launcher
 from lerna.plugins.sweeper import Sweeper
 from lerna.types import TaskFunction
-from omegaconf import DictConfig, OmegaConf
+from lerna.omegaconf import DictConfig, OmegaConf
 
 # IMPORTANT:
 # If your plugin imports any module that takes more than a fraction of a second to import,

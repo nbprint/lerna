@@ -47,7 +47,15 @@ jobs:
             primary: true
         include:
           - target: native
+            omegaconf: python
             dist_path: dist
+          - platform:
+              name: ubuntu-24.04-rust
+              os: ubuntu-24.04
+            python:
+              version: "3.11"
+            target: parity
+            omegaconf: rust
           - platform:
               name: pyodide
               os: ubuntu-24.04
@@ -60,6 +68,7 @@ jobs:
 
     env:
       CIBW_BUILD: "${{ matrix.python.cibuildwheel }}-*"
+      LERNA_OMEGACONF: ${{ matrix.omegaconf }}
 
     steps:
       - name: Checkout
@@ -95,6 +104,10 @@ jobs:
         run: make coverage
         if: matrix.target == 'native'
 
+      - name: Test (Rust OmegaConf)
+        run: make develop-py test-py
+        if: matrix.target == 'parity'
+
       - name: Build and test Pyodide wheel
         run: make test-pyodide
         if: matrix.target == 'pyodide'
@@ -104,7 +117,7 @@ jobs:
         with:
           name: test-results-${{ matrix.platform.name }}-${{ matrix.python.version }}
           path: '**/junit.xml'
-        if: always() && matrix.target == 'native'
+        if: always() && matrix.target != 'pyodide'
 
       - name: Publish test results
         uses: EnricoMi/publish-unit-test-result-action@da5b7be67623cd59bbbd1a0ce4f022050a55605f  # v2.26.0
@@ -181,6 +194,7 @@ jobs:
         if: matrix.platform.name == 'ubuntu-24.04' && matrix.python.primary
 
       - name: Upload distributions
+        if: matrix.dist_path
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: dist-${{ matrix.platform.name }}-${{ matrix.python.version }}

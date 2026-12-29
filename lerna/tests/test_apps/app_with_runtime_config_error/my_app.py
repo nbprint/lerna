@@ -1,7 +1,7 @@
 # Copyright (c) Facebook, Inc. and its affiliates. All Rights Reserved
-from omegaconf import DictConfig
 
 import lerna
+from lerna.omegaconf import DictConfig
 
 
 def foo(cfg: DictConfig) -> None:
