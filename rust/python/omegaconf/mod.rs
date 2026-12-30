@@ -360,8 +360,23 @@ pub(crate) fn resolved_to_py(
             computed.set_flag(computed.root(), "readonly", Some(true));
             new_config(py, computed)
         }
-        Resolved::Value(value) => config_value_to_py(py, &value),
+        Resolved::Value(value) => scalar_to_py(py, &value),
     }
+}
+
+// Keep the escaped spelling in the tree for YAML and unresolved comparisons.
+pub(crate) fn scalar_to_py(py: Python<'_>, value: &ConfigValue) -> PyResult<Py<PyAny>> {
+    if let Some(literal) = value.escaped_missing() {
+        return Ok(schema::helper(py)?
+            .call_method1("_EscapedMissing", (literal,))?
+            .unbind());
+    }
+    config_value_to_py(py, value)
+}
+
+fn escaped_missing(obj: &Bound<'_, PyAny>) -> PyResult<bool> {
+    Ok(!obj.is_exact_instance_of::<PyString>()
+        && obj.is_instance(&schema::helper(obj.py())?.getattr("_EscapedMissing")?)?)
 }
 
 /// The Python object for a node that is not a container. An enum member is returned
@@ -381,7 +396,7 @@ pub(crate) fn leaf_to_py(py: Python<'_>, cfg: &Config, id: NodeId) -> PyResult<P
                 .unbind());
         }
     }
-    config_value_to_py(py, &value)
+    scalar_to_py(py, &value)
 }
 
 /// The name a dict key is stored under and, for a key that is not a string, the key.
@@ -437,6 +452,9 @@ pub(crate) fn to_value_with(obj: &Bound<'_, PyAny>, objects: bool) -> PyResult<C
     } else if obj.is_instance_of::<PyFloat>() {
         Ok(ConfigValue::Float(obj.extract()?))
     } else if let Ok(text) = obj.cast::<PyString>() {
+        if escaped_missing(obj)? {
+            return Ok(ConfigValue::String(format!("\\{text}")));
+        }
         Ok(ConfigValue::String(text.to_string()))
     } else if let Ok(dict) = obj.cast::<PyDict>() {
         let mut out = ConfigDict::new();

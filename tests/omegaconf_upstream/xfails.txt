@@ -115,7 +115,6 @@ tests/interpolation/test_interpolation.py::test_interpolation_type_validated_ok[
 tests/interpolation/test_interpolation.py::test_interpolation_type_validated_ok[expected_type]
 tests/interpolation/test_interpolation.py::test_interpolation_type_validated_ok[intermediate_type_mismatch_ok]
 tests/interpolation/test_interpolation.py::test_interpolation_type_validated_ok[list_str]
-tests/interpolation/test_interpolation.py::test_interpolation_with_missing
 tests/interpolation/test_interpolation.py::test_invalid_intermediate_result_when_not_throwing[invalid]
 tests/interpolation/test_interpolation.py::test_invalid_intermediate_result_when_not_throwing[missing]
 tests/interpolation/test_interpolation.py::test_merge_with_interpolation

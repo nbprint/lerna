@@ -142,6 +142,19 @@ impl ConfigValue {
         }
     }
 
+    /// Decode one escape only when the entire string spells an escaped missing marker.
+    pub fn escaped_missing(&self) -> Option<&str> {
+        let Self::String(text) = self else {
+            return None;
+        };
+        let literal = text.strip_prefix('\\')?;
+        literal
+            .strip_suffix("???")?
+            .bytes()
+            .all(|b| b == b'\\')
+            .then_some(literal)
+    }
+
     /// Check if this is an interpolation
     pub fn is_interpolation(&self) -> bool {
         matches!(self, ConfigValue::Interpolation(_))
