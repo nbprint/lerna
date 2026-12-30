@@ -95,6 +95,10 @@ test-py:  ## run python tests
 # alias
 tests-py: test-py
 
+.PHONY: test-omegaconf
+test-omegaconf:  ## run upstream OmegaConf tests against Python and Rust (Python 3.11)
+	python tests/omegaconf_upstream/run.py
+
 coverage-py:  ## run python tests and collect test coverage
 	python -m pytest -v lerna/tests --cov=lerna --cov-report term-missing --cov-report xml
 
