@@ -26,6 +26,7 @@ pub(crate) fn config_value_to_py(py: Python, value: &ConfigValue) -> PyResult<Py
         },
         ConfigValue::Bool(b) => Ok((*b).into_pyobject(py)?.to_owned().into_any().unbind()),
         ConfigValue::Int(i) => Ok((*i).into_pyobject(py)?.to_owned().into_any().unbind()),
+        ConfigValue::BigInt(i) => Ok(i.as_ref().into_pyobject(py)?.into_any().unbind()),
         ConfigValue::Float(f) => Ok((*f).into_pyobject(py)?.to_owned().into_any().unbind()),
         ConfigValue::String(s) => Ok(s.as_str().into_pyobject(py)?.to_owned().into_any().unbind()),
         ConfigValue::Interpolation(s) => {
@@ -67,6 +68,8 @@ fn py_to_config_value(py: Python, obj: &Bound<'_, PyAny>) -> PyResult<ConfigValu
         Ok(ConfigValue::Bool(b))
     } else if let Ok(i) = obj.extract::<i64>() {
         Ok(ConfigValue::Int(i))
+    } else if obj.is_instance_of::<PyInt>() {
+        Ok(ConfigValue::BigInt(Box::new(obj.extract()?)))
     } else if let Ok(f) = obj.extract::<f64>() {
         Ok(ConfigValue::Float(f))
     } else if let Ok(s) = obj.extract::<String>() {

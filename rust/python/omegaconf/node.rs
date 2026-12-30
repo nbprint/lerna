@@ -412,7 +412,7 @@ impl PyMetadata {
     fn set_object_type(&self, py: Python<'_>, value: &Bound<'_, PyAny>) -> PyResult<()> {
         let (tree, id) = locate(py, &self.tree, self.id)?;
         let object = if !value.is_none() && schema::is_structured(value)? {
-            Some(ObjectType::Struct(schema::struct_ref(value)?))
+            Some(ObjectType::Struct(schema::struct_ref_with(value, super::allows_objects(py, &tree, id)?)?))
         } else {
             None
         };

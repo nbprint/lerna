@@ -60,16 +60,16 @@ impl PyListConfig {
 #[pymethods]
 impl PyListConfig {
     #[new]
-    #[pyo3(signature = (content=None, *, ref_type=None, element_type=None, is_optional=true, flags=None))]
+    #[pyo3(signature = (content=Python::attach(|py| PyList::empty(py).into_any().unbind()), *, ref_type=None, element_type=None, is_optional=true, flags=None))]
     fn new(
         py: Python<'_>,
-        content: Option<&Bound<'_, PyAny>>,
+        content: Py<PyAny>,
         ref_type: Option<&Bound<'_, PyAny>>,
         element_type: Option<&Bound<'_, PyAny>>,
         is_optional: bool,
         flags: Option<HashMap<String, bool>>,
     ) -> PyResult<PyClassInitializer<Self>> {
-        let cfg = construct(py, content, ref_type, element_type, is_optional, flags, true)?;
+        let cfg = construct(py, content.bind(py), ref_type, element_type, is_optional, flags, true)?;
         let id = cfg.root();
         if !cfg.is_list(id) {
             return Err(super::ValidationError::new_err(

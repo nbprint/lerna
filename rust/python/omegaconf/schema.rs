@@ -15,14 +15,14 @@ use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple, PyT
 use lerna::config::ConfigValue;
 use lerna::omegaconf::{
     define_struct, register_enum, reserve_struct, EnumDef, EnumRef, Input, StructDef, StructRef,
-    Type, TypeSpec,
+    ErrorKind, OmegaConfError, Type, TypeSpec,
 };
 
-use super::{is_vanilla_container, key_of, read, to_value, to_value_with, view_of, ValidationError};
+use super::{is_vanilla_container, key_of, read, to_value, to_value_with, ValidationError};
 
 #[derive(Default)]
 struct Registry {
-    structs: HashMap<usize, StructRef>,
+    structs: HashMap<(usize, bool), StructRef>,
     struct_classes: HashMap<StructRef, Py<PyAny>>,
     enums: HashMap<usize, EnumRef>,
     enum_classes: HashMap<EnumRef, Py<PyAny>>,
@@ -96,7 +96,11 @@ fn enum_ref(cls: &Bound<'_, PyAny>) -> PyResult<EnumRef> {
 
 /// The schema of a dataclass or attrs class, described on first use.
 pub(crate) fn struct_ref(cls: &Bound<'_, PyAny>) -> PyResult<StructRef> {
-    let key = cls.as_ptr() as usize;
+    struct_ref_with(cls, false)
+}
+
+pub(crate) fn struct_ref_with(cls: &Bound<'_, PyAny>, objects: bool) -> PyResult<StructRef> {
+    let key = (cls.as_ptr() as usize, objects);
     if let Some(reference) = REGISTRY.lock().unwrap().structs.get(&key) {
         return Ok(*reference);
     }
@@ -105,15 +109,24 @@ pub(crate) fn struct_ref(cls: &Bound<'_, PyAny>) -> PyResult<StructRef> {
     let reference = reserve_struct();
     {
         let mut registry = REGISTRY.lock().unwrap();
+        if let Some(&original) = registry.structs.get(&(key.0, !objects)) {
+            reference.set_identity(original);
+        }
         registry.structs.insert(key, reference);
         registry
             .struct_classes
             .insert(reference, cls.clone().unbind());
     }
-    let described = describe(cls).map_err(invalid);
+    let described = describe(cls, objects).map_err(invalid);
     match described {
         Ok(def) => {
             define_struct(reference, def);
+            let cls = cls.clone().unbind();
+            reference.set_factory(move || Python::attach(|py| {
+                field_values(cls.bind(py), objects)
+                    .map(|fields| Input::Struct(reference, fields))
+                    .map_err(|err| OmegaConfError::new(ErrorKind::Validation, err.to_string()))
+            }));
             Ok(reference)
         }
         Err(error) => {
@@ -125,7 +138,7 @@ pub(crate) fn struct_ref(cls: &Bound<'_, PyAny>) -> PyResult<StructRef> {
     }
 }
 
-fn describe(cls: &Bound<'_, PyAny>) -> PyResult<StructDef> {
+fn describe(cls: &Bound<'_, PyAny>, objects: bool) -> PyResult<StructDef> {
     let helper = helper(cls.py())?;
     type Described<'py> = (
         String,
@@ -134,25 +147,25 @@ fn describe(cls: &Bound<'_, PyAny>) -> PyResult<StructDef> {
         Vec<(String, Bound<'py, PyAny>)>,
     );
     let (name, bases, frozen, fields): Described<'_> =
-        helper.call_method1("describe", (cls,))?.extract()?;
-    let bases = bases.iter().map(struct_ref).collect::<PyResult<_>>()?;
+        helper.call_method1("describe", (cls, objects))?.extract()?;
+    let bases = bases.iter().map(|base| struct_ref_with(base, objects)).collect::<PyResult<_>>()?;
     let fields = fields
         .iter()
-        .map(|(field, hint)| Ok((field.clone(), type_spec(hint)?)))
+        .map(|(field, hint)| Ok((field.clone(), type_spec(hint, objects)?)))
         .collect::<PyResult<_>>()?;
     Ok(StructDef {
         name,
         bases,
         fields,
-        defaults: field_values(cls)?,
+        defaults: Vec::new(),
         frozen,
     })
 }
 
 /// The type that a described type hint stands for.
-fn type_spec(hint: &Bound<'_, PyAny>) -> PyResult<TypeSpec> {
+fn type_spec(hint: &Bound<'_, PyAny>, objects: bool) -> PyResult<TypeSpec> {
     let kind: String = hint.get_item(0)?.extract()?;
-    let inner = || type_spec(&hint.get_item(1)?);
+    let inner = || type_spec(&hint.get_item(1)?, objects);
     Ok(match kind.as_str() {
         "optional" => TypeSpec {
             optional: true,
@@ -166,7 +179,7 @@ fn type_spec(hint: &Bound<'_, PyAny>) -> PyResult<TypeSpec> {
         "list" => TypeSpec::required(Type::List(Box::new(inner()?))),
         "dict" => TypeSpec::required(Type::Dict(Box::new(inner()?))),
         "enum" => TypeSpec::required(Type::Enum(enum_ref(&hint.get_item(1)?)?)),
-        "struct" => TypeSpec::required(Type::Struct(struct_ref(&hint.get_item(1)?)?)),
+        "struct" => TypeSpec::required(Type::Struct(struct_ref_with(&hint.get_item(1)?, objects)?)),
         _ => TypeSpec::any(),
     })
 }
@@ -179,9 +192,10 @@ pub(crate) fn root_spec(
     element_type: Option<&Bound<'_, PyAny>>,
     is_optional: bool,
     list: bool,
+    objects: bool,
 ) -> PyResult<TypeSpec> {
     let described = |tp: &Bound<'_, PyAny>| {
-        type_spec(&helper(py)?.call_method1("hint", (tp,)).map_err(invalid)?)
+        type_spec(&helper(py)?.call_method1("hint", (tp,)).map_err(invalid)?, objects)
     };
     let container = |element: TypeSpec| {
         let element = Box::new(element);
@@ -203,13 +217,13 @@ pub(crate) fn root_spec(
 }
 
 /// The value of each field of a class or an instance.
-fn field_values(obj: &Bound<'_, PyAny>) -> PyResult<Vec<(String, Input)>> {
+fn field_values(obj: &Bound<'_, PyAny>, objects: bool) -> PyResult<Vec<(String, Input)>> {
     let values: Vec<(String, Bound<'_, PyAny>)> = helper(obj.py())?
         .call_method1("values", (obj,))?
         .extract()?;
     values
         .iter()
-        .map(|(name, value)| Ok((name.clone(), to_input(value)?)))
+        .map(|(name, value)| Ok((name.clone(), to_input_with(value, objects)?)))
         .collect()
 }
 
@@ -248,8 +262,14 @@ pub(crate) fn to_input_with(obj: &Bound<'_, PyAny>, objects: bool) -> PyResult<I
         }
         return Ok(Input::List(items));
     }
-    if let Ok((tree, id)) = view_of(obj) {
-        return read(py, &tree, |cfg| Ok(cfg.to_input(id)));
+    if let Ok((tree, id)) = super::node_of(obj) {
+        return read(py, &tree, |cfg| {
+            if cfg.is_container(id) {
+                Ok(Input::Config(Box::new(cfg.extract(id))))
+            } else {
+                Ok(cfg.to_input(id))
+            }
+        });
     }
     if is_vanilla_container(obj) {
         // A config of the omegaconf package keeps its enum members and loses its classes.
@@ -269,7 +289,7 @@ pub(crate) fn to_input_with(obj: &Bound<'_, PyAny>, objects: bool) -> PyResult<I
         } else {
             obj.get_type().into_any()
         };
-        return Ok(Input::Struct(struct_ref(&cls)?, field_values(obj)?));
+        return Ok(Input::Struct(struct_ref_with(&cls, objects)?, field_values(obj, objects)?));
     }
     if let Ok(path) = obj.call_method0("__fspath__") {
         return Ok(Input::Value(to_value(&path)?));

@@ -45,6 +45,8 @@ pub enum ConfigValue {
     Bool(bool),
     /// Integer value
     Int(i64),
+    /// Python integers outside the signed 64-bit range.
+    BigInt(Box<num_bigint::BigInt>),
     /// Float value
     Float(f64),
     /// String value
@@ -59,6 +61,15 @@ pub enum ConfigValue {
     Interpolation(String),
     /// Missing value marker
     Missing,
+}
+
+impl From<num_bigint::BigInt> for ConfigValue {
+    fn from(value: num_bigint::BigInt) -> Self {
+        match i64::try_from(&value) {
+            Ok(i) => Self::Int(i),
+            Err(_) => Self::BigInt(Box::new(value)),
+        }
+    }
 }
 
 impl ConfigValue {
@@ -93,6 +104,7 @@ impl ConfigValue {
         match self {
             ConfigValue::Float(f) => Some(*f),
             ConfigValue::Int(i) => Some(*i as f64),
+            ConfigValue::BigInt(i) => i.to_string().parse().ok(),
             _ => None,
         }
     }
@@ -201,6 +213,7 @@ impl fmt::Display for ConfigValue {
             ConfigValue::Null => write!(f, "null"),
             ConfigValue::Bool(b) => write!(f, "{}", b),
             ConfigValue::Int(i) => write!(f, "{}", i),
+            ConfigValue::BigInt(i) => write!(f, "{i}"),
             ConfigValue::Float(fl) => write!(f, "{}", fl),
             ConfigValue::String(s) => write!(f, "{}", s),
             ConfigValue::Interpolation(s) => write!(f, "{}", s),

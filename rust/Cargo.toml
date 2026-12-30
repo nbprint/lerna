@@ -15,6 +15,7 @@ crate-type = ["rlib"]
 
 [dependencies]
 indexmap = "2"
+num-bigint = "0.4"
 rand = "0.10"
 yaml-rust2 = { version = "0.13", default-features = false }
 

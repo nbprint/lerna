@@ -7,7 +7,7 @@ the package is not installed.
 """
 
 import re
-from collections.abc import MutableMapping, Sequence
+from collections.abc import MutableMapping, MutableSequence
 from types import UnionType
 from typing import Any, ClassVar, Union, get_args, get_origin
 
@@ -25,9 +25,9 @@ open_dict = _rust.open_dict
 read_write = _rust.read_write
 is_structured_config = _rust.is_structured_config
 
-# As in omegaconf, where DictConfig is a MutableMapping and ListConfig a Sequence.
+# Match the container protocols of the Python implementation.
 MutableMapping.register(DictConfig)
-Sequence.register(ListConfig)
+MutableSequence.register(ListConfig)
 
 OmegaConfBaseException = _rust.OmegaConfBaseException
 MissingMandatoryValue = _rust.MissingMandatoryValue
@@ -38,10 +38,8 @@ InterpolationToMissingValueError = _rust.InterpolationToMissingValueError
 ReadonlyConfigError = _rust.ReadonlyConfigError
 ValidationError = _rust.ValidationError
 
-# The Rust classes raise the builtin errors where omegaconf raises these subclasses,
-# and ValidationError for a value of an unsupported type.
-ConfigKeyError = KeyError
-ConfigAttributeError = AttributeError
+ConfigKeyError = _rust.ConfigKeyError
+ConfigAttributeError = _rust.ConfigAttributeError
 UnsupportedValueType = ValidationError
 
 # Every node of a config is one of these.

@@ -757,7 +757,8 @@ def _merge_dict_override(node: DictConfig, key: str, configured_value: ConfigOve
         return OmegaConf.merge(configured_value, override)
     if not _CAN_MERGE_INTO_EMPTY_NODE:
         # Older OmegaConf needs the materialized schema and lacks _allow_readonly_target.
-        merged = OmegaConf.merge(configured_value, override)
+        source = OmegaConf.create(override, flags={"allow_objects": True}) if isinstance(override, dict) else override
+        merged = OmegaConf.merge(configured_value, source)
         merged._set_key(key)
     else:
         # Preserve the field's schema and interpolation context without copying siblings.

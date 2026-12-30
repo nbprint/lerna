@@ -8,7 +8,7 @@ from pytest import MonkeyPatch, fixture, mark, param, raises
 from yaml import YAMLError
 
 from lerna import compose, initialize_config_dir, initialize_config_module
-from lerna.omegaconf import BACKEND, OmegaConf
+from lerna.omegaconf import OmegaConf
 
 
 @fixture(params=["file", "pkg"])
@@ -67,8 +67,7 @@ def test_reads_like_omegaconf(compose_yaml: Any, tmp_path: Path, text: str) -> N
         assert repr(actual) == repr(expected)
 
 
-@mark.skipif(BACKEND == "rust", reason="integers outside 64 bits are not supported by the Rust OmegaConf")
-@mark.parametrize("value", [18446744073709551615, -123456789012345678901234567890])
+@mark.parametrize("value", [18446744073709551615, -123456789012345678901234567890, 2**160])
 def test_integers_outside_64_bits(compose_yaml: Any, value: int) -> None:
     for config in compose_yaml(f"a: {value}\n"):
         assert config.a == value

@@ -135,6 +135,7 @@ fn config_value_to_yaml(value: &ConfigValue, indent: usize) -> String {
         ConfigValue::Null => "null".to_string(),
         ConfigValue::Bool(b) => b.to_string(),
         ConfigValue::Int(i) => i.to_string(),
+        ConfigValue::BigInt(i) => i.to_string(),
         ConfigValue::Float(f) => {
             if f.is_nan() {
                 ".nan".to_string()

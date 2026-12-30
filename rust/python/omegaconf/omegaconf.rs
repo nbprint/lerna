@@ -10,7 +10,7 @@ use pyo3::types::{PyDict, PyList, PySet, PyString, PyTuple, PyType};
 
 use lerna::config::{ConfigDict, ConfigValue};
 use lerna::omegaconf::{
-    clear_resolver, clear_resolvers, has_resolver, register_resolver, Config, ErrorKind, Input,
+    clear_resolver, clear_resolvers, has_resolver, register_resolver, Config, ErrorKind,
     ListMergeMode, NodeId, ObjectType, OmegaConfError, Resolved, ResolverContext, TypeSpec,
 };
 
@@ -100,12 +100,7 @@ impl PyConfigValue {
 /// A standalone config for an argument of `OmegaConf.merge`.
 pub(crate) fn to_config(obj: &Bound<'_, PyAny>) -> PyResult<Config> {
     if let Ok((tree, id)) = view_of(obj) {
-        let whole = read(obj.py(), &tree, |cfg| {
-            Ok((cfg.root() == id).then(|| cfg.clone()))
-        })?;
-        if let Some(cfg) = whole {
-            return Ok(cfg);
-        }
+        return read(obj.py(), &tree, |cfg| Ok(cfg.extract(id)));
     }
     Config::from_input(&TypeSpec::any(), &to_input(obj)?).map_err(to_py_err)
 }
@@ -114,7 +109,7 @@ pub(crate) fn to_config(obj: &Bound<'_, PyAny>) -> PyResult<Config> {
 /// content can be `None` or `???`. Without content the config is empty.
 pub(crate) fn construct(
     py: Python<'_>,
-    content: Option<&Bound<'_, PyAny>>,
+    content: &Bound<'_, PyAny>,
     ref_type: Option<&Bound<'_, PyAny>>,
     element_type: Option<&Bound<'_, PyAny>>,
     is_optional: bool,
@@ -122,15 +117,10 @@ pub(crate) fn construct(
     list: bool,
 ) -> PyResult<Config> {
     let flags = flags.unwrap_or_default();
-    let typed = ref_type.is_some() || element_type.is_some();
-    let value = match content {
-        Some(content) => to_input_with(content, flags.get("allow_objects") == Some(&true))?,
-        None if typed => Input::Value(ConfigValue::Null),
-        None if list => Input::Value(ConfigValue::List(Vec::new())),
-        None => Input::Value(ConfigValue::Dict(ConfigDict::new())),
-    };
-    let spec = if typed {
-        schema::root_spec(py, ref_type, element_type, is_optional, list)?
+    let objects = flags.get("allow_objects") == Some(&true);
+    let value = to_input_with(content, objects)?;
+    let spec = if content.is_none() || ref_type.is_some() || element_type.is_some() {
+        schema::root_spec(py, ref_type, element_type, is_optional, list, objects)?
     } else {
         TypeSpec::any()
     };
@@ -254,6 +244,7 @@ impl PyOmegaConf {
     ) -> PyResult<Py<PyAny>> {
         let cfg = match obj {
             None => Config::new(ConfigValue::Dict(ConfigDict::new())),
+            Some(obj) if obj.is_none() => Ok(construct(py, obj, None, None, true, None, false)?),
             Some(obj) => match obj.cast::<PyString>() {
                 Ok(yaml) => Config::from_yaml(&yaml.to_string()),
                 Err(_) => {
@@ -374,12 +365,21 @@ impl PyOmegaConf {
 
     /// Rebuild a pickled config.
     #[classmethod]
+    #[pyo3(signature = (state, path, context=None))]
     fn _from_state(
         cls: &Bound<'_, PyType>,
         state: &Bound<'_, PyAny>,
         path: &Bound<'_, PyAny>,
+        context: Option<(Py<PyAny>, Py<PyAny>)>,
     ) -> PyResult<Py<PyAny>> {
-        super::copy::from_state(cls.py(), state, path)
+        let py = cls.py();
+        let result = super::copy::from_state(py, state, path)?;
+        if let Some((parent, key)) = context {
+            let top = result.bind(py).call_method0("_get_root")?;
+            top.call_method1("_set_parent", (parent,))?;
+            top.call_method1("_set_key", (key,))?;
+        }
+        Ok(result)
     }
 
     /// The type of a config, or of the item under `key`: the class of a structured
@@ -615,9 +615,15 @@ impl PyOmegaConf {
     #[staticmethod]
     #[pyo3(signature = (*configs))]
     fn merge(py: Python<'_>, configs: &Bound<'_, PyTuple>) -> PyResult<Py<PyAny>> {
+        let objects = match configs.iter().next().as_ref().and_then(|obj| view_of(obj).ok()) {
+            Some((tree,id)) => super::allows_objects(py, &tree, id)?,
+            None => false,
+        };
         let configs: Vec<Config> = configs
             .iter()
-            .map(|cfg| to_config(&cfg))
+            .map(|cfg| if objects && !Self::is_config(&cfg) {
+                Config::from_input(&TypeSpec::any(), &to_input_with(&cfg, true)?).map_err(to_py_err)
+            } else { to_config(&cfg) })
             .collect::<PyResult<_>>()?;
         let refs: Vec<&Config> = configs.iter().collect();
         let merged = Config::merge(&refs, ListMergeMode::Replace).map_err(to_py_err)?;
@@ -689,9 +695,10 @@ impl PyOmegaConf {
             Some(value) => to_input(value)?,
             None => ConfigValue::Null.into(),
         };
-        write(py, &tree, |cfg| {
-            cfg.update_input(id, key, &value, merge, force_add)
-        })
+        let mut owner = tree.bind(py).try_borrow_mut()?;
+        let cfg = &mut owner.cfg;
+        cfg.update_input(id, key, &value, merge, force_add)
+            .map_err(|err| super::error_at(py, cfg, id, key, err))
     }
 
     /// A node that holds one value and has no parent. With the `allow_objects`
@@ -730,7 +737,9 @@ impl PyOmegaConf {
     /// Replace the interpolations of a config with their values.
     #[staticmethod]
     fn resolve(py: Python<'_>, cfg: &Bound<'_, PyAny>) -> PyResult<()> {
-        let (tree, id) = view_of(cfg)?;
+        let (tree, id) = view_of(cfg).map_err(|_| PyValueError::new_err(
+            format!("Invalid config type ({})", cfg.get_type().name().unwrap())
+        ))?;
         // Read first, so that a resolver can use the config it is called for.
         let values = read(py, &tree, |cfg| {
             cfg.resolved_interpolations(id).map_err(to_py_err)

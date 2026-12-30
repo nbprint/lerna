@@ -93,7 +93,7 @@ class ImportlibResourcesConfigSource(ConfigSource):
                         raw_config = {}
                     cfg = OmegaConf.create(raw_config)
                 except Exception:  # noqa: BLE001
-                    # OmegaConf reads what Rust cannot, such as integers outside 64 bits, and reports errors as Hydra does
+                    # Let OmegaConf report YAML errors as Hydra does.
                     cfg = OmegaConf.load(io.StringIO(content_str))
             else:
                 cfg = OmegaConf.load(io.StringIO(content_str))

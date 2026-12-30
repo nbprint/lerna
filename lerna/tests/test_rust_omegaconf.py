@@ -290,8 +290,20 @@ class TestInterpolation:
 
     def test_interpolation_to_container_is_the_same_node(self) -> None:
         cfg = DictConfig({"a": {"b": 1}, "ref": "${a}"})
+        assert cfg.ref is cfg.a
         cfg.ref.b = 2
         assert cfg.a.b == 2
+
+    def test_large_integer_round_trip(self) -> None:
+        value = -(2**160)
+        cfg = DictConfig({"n": str(value)}, element_type=int)
+        assert cfg.n == value
+        assert OmegaConf.create(OmegaConf.to_yaml(cfg)).n == value
+
+    def test_structured_merge_across_object_flags(self) -> None:
+        base = OmegaConf.structured(User)
+        override = OmegaConf.structured(User, flags={"allow_objects": True})
+        assert OmegaConf.get_type(OmegaConf.merge(base, override)) is User
 
     def test_missing_key(self) -> None:
         from lerna.lerna import InterpolationKeyError, InterpolationResolutionError
@@ -1378,13 +1390,14 @@ class TestNodeApi:
         with pytest.raises(rust_omegaconf.InterpolationKeyError):
             _ = other.a.v
 
-    def test_pickle_of_detached_node_keeps_its_content(self) -> None:
+    def test_pickle_of_detached_node_keeps_its_interpolation_context(self) -> None:
         full = OmegaConf.create({"x": 1})
         node = OmegaConf.create({"v": "${x}", "w": 2})
         node._set_parent(full)
         loaded = pickle.loads(pickle.dumps(node))
         assert OmegaConf.to_container(loaded) == {"v": "${x}", "w": 2}
-        assert loaded._get_parent() is None
+        assert loaded._get_parent() == full
+        assert loaded.v == 1
 
     @pytest.mark.parametrize("protocol", range(2, pickle.HIGHEST_PROTOCOL + 1))
     def test_pickle_protocols(self, protocol: int) -> None:

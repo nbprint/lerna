@@ -362,36 +362,35 @@ fn split_sign(text: &str) -> (bool, &str) {
 }
 
 fn construct_int(text: &str) -> Result<ConfigValue> {
+    use num_bigint::BigInt;
+
     let invalid = || yaml_err(format!("invalid integer value '{text}'"));
     let cleaned = text.replace('_', "");
     let (negative, digits) = split_sign(&cleaned);
-    let magnitude: i128 = if digits == "0" {
-        0
+    if digits == "0" || !digits.starts_with('0') {
+        if let Ok(value) = cleaned.parse::<i64>() {
+            return Ok(ConfigValue::Int(value));
+        }
+    }
+    let magnitude = if digits.contains(':') {
+        let mut total = BigInt::from(0);
+        for part in digits.split(':') {
+            total = total * 60 + part.parse::<BigInt>().map_err(|_| invalid())?;
+        }
+        total
     } else if let Some(binary) = digits.strip_prefix("0b") {
-        i128::from_str_radix(binary, 2).map_err(|_| invalid())?
+        BigInt::parse_bytes(binary.as_bytes(), 2).ok_or_else(invalid)?
     } else if let Some(hex) = digits.strip_prefix("0x") {
-        i128::from_str_radix(hex, 16).map_err(|_| invalid())?
+        BigInt::parse_bytes(hex.as_bytes(), 16).ok_or_else(invalid)?
     } else if digits.starts_with('0') {
         // `int(text, 8)` also takes the `0o` prefix.
         let octal = digits.strip_prefix("0o").unwrap_or(digits);
-        i128::from_str_radix(octal, 8).map_err(|_| invalid())?
-    } else if digits.contains(':') {
-        let mut total: i128 = 0;
-        for part in digits.split(':') {
-            let part: i128 = part.parse().map_err(|_| invalid())?;
-            total = total
-                .checked_mul(60)
-                .and_then(|t| t.checked_add(part))
-                .ok_or_else(invalid)?;
-        }
-        total
+        BigInt::parse_bytes(octal.as_bytes(), 8).ok_or_else(invalid)?
     } else {
         digits.parse().map_err(|_| invalid())?
     };
     let value = if negative { -magnitude } else { magnitude };
-    i64::try_from(value)
-        .map(ConfigValue::Int)
-        .map_err(|_| yaml_err(format!("integer value '{text}' does not fit in 64 bits")))
+    Ok(ConfigValue::from(value))
 }
 
 fn construct_float(text: &str) -> Result<ConfigValue> {
@@ -557,7 +556,10 @@ mod tests {
         assert_eq!(value("abc"), ConfigValue::String("abc".into()));
         assert!(message("a: 1\n---\nb: 2\n").contains("expected a single document"));
         assert!(load("a: [1, 2").is_err());
-        assert!(message("a: 123456789012345678901234567890").contains("does not fit in 64 bits"));
+        assert_eq!(
+            value("0x10000000000000000").to_string(),
+            "18446744073709551616"
+        );
     }
 
     #[test]

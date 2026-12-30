@@ -161,6 +161,7 @@ fn scalar(value: &ConfigValue) -> Option<Scalar> {
         ConfigValue::Null => ("null".to_string(), "!!null"),
         ConfigValue::Bool(b) => (b.to_string(), "!!bool"),
         ConfigValue::Int(i) => (i.to_string(), "!!int"),
+        ConfigValue::BigInt(i) => (i.to_string(), "!!int"),
         ConfigValue::Float(f) => (float_text(*f), "!!float"),
         ConfigValue::String(text) | ConfigValue::Interpolation(text) => {
             return Some(string_scalar(text))

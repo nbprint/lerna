@@ -169,7 +169,7 @@ ratio: 3.14
         for (yaml, message) in [
             ("a: !custom 1", "could not determine a constructor"),
             ("a: 1\na: 2", "found duplicate key a"),
-            ("a: 18446744073709551615", "does not fit in 64 bits"),
+            ("a: !!int not-a-number", "invalid integer value"),
         ] {
             let error = parse_yaml(yaml).unwrap_err().to_string();
             assert!(error.contains(message), "{}", error);
