@@ -314,7 +314,7 @@ pub(crate) fn get_node(
             }
             cfg.child(id, &position.to_string())
         } else {
-            let (name, _) = key_of(key)?;
+            let (name, _) = super::PyDictConfig::normalize_key(cfg, id, key)?;
             let child = cfg.child(id, &name);
             if child.is_none() {
                 if throw_on_missing_key {
@@ -397,6 +397,15 @@ pub struct PyMetadata {
 
 #[pymethods]
 impl PyMetadata {
+    #[getter]
+    fn key_type(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let (tree, id) = locate(py, &self.tree, self.id)?;
+        read(py, &tree, |cfg| match cfg.key_type(id) {
+            Some(ty) => config_value_to_py(py, ty),
+            None => Ok(py.import("typing")?.getattr("Any")?.unbind()),
+        })
+    }
+
     #[getter]
     fn ref_type(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let (tree, id) = locate(py, &self.tree, self.id)?;

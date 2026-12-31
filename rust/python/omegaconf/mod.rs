@@ -24,7 +24,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 use pyo3::create_exception;
-use pyo3::exceptions::{PyException, PyKeyError, PyTypeError, PyValueError};
+use pyo3::exceptions::{PyException, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
@@ -425,9 +425,18 @@ pub(crate) fn key_of(key: &Bound<'_, PyAny>) -> PyResult<(String, Option<ConfigV
         ConfigValue::Int(key.extract()?)
     } else if key.is_instance_of::<PyFloat>() {
         ConfigValue::Float(key.extract()?)
+    } else if key.is_instance_of::<pyo3::types::PyBytes>() || schema::is_enum_member(key)? {
+        // Distinguish opaque keys even when an enum defines a custom repr.
+        let name = if key.is_instance_of::<pyo3::types::PyBytes>() {
+            key.repr()?.to_string()
+        } else {
+            let cls = key.get_type();
+            format!("{}.{}.{}", cls.module()?, cls.qualname()?, key.getattr("name")?)
+        };
+        ConfigValue::Object(Opaque::new(&name, key.clone().unbind()))
     } else {
-        return Err(PyKeyError::new_err(format!(
-            "Unsupported key type {}",
+        return Err(config_error(key.py(), "KeyValidationError", format!(
+            "Incompatible key type '{}'",
             key.get_type().name()?
         )));
     };
@@ -627,14 +636,17 @@ pub fn register(m: &Bound<PyModule>) -> PyResult<()> {
     let base = py.get_type::<OmegaConfBaseException>();
     base.setattr("full_key", py.None())?;
     base.setattr("object_type", py.None())?;
-    for name in ["KeyError", "AttributeError", "IndexError", "TypeError"] {
-        let builtin = py.import("builtins")?.getattr(name)?;
-        let name = format!("Config{name}");
+    for (name, builtin) in [
+        ("ConfigKeyError", "KeyError"), ("ConfigAttributeError", "AttributeError"),
+        ("ConfigIndexError", "IndexError"), ("ConfigTypeError", "TypeError"),
+        ("KeyValidationError", "ValueError"),
+    ] {
+        let builtin = py.import("builtins")?.getattr(builtin)?;
         let attrs = PyDict::new(py);
         attrs.set_item("__module__", "omegaconf.errors")?;
-        let class = py.get_type::<pyo3::types::PyType>().call1((&name, (&base, builtin), attrs))?;
-        schema::helper(py)?.setattr(&name, &class)?;
-        submodule.add(&name, class)?;
+        let class = py.get_type::<pyo3::types::PyType>().call1((name, (&base, builtin), attrs))?;
+        schema::helper(py)?.setattr(name, &class)?;
+        submodule.add(name, class)?;
     }
     add_all(&submodule)?;
     submodule.add_class::<PyConfigValue>()?;

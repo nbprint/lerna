@@ -69,7 +69,8 @@ fn state(py: Python<'_>, cfg: &Config, id: NodeId) -> PyResult<Py<PyAny>> {
         Some(ObjectType::Struct(reference)) => schema::struct_class(py, reference),
         _ => None,
     };
-    Ok(("d", items, flags, class)
+    let key_type = cfg.key_type(id).map(|ty| config_value_to_py(py, ty)).transpose()?;
+    Ok(("d", items, flags, class, key_type)
         .into_pyobject(py)?
         .into_any()
         .unbind())
@@ -121,6 +122,12 @@ fn restore_flags(cfg: &mut Config, id: NodeId, state: &Bound<'_, PyAny>) -> PyRe
     let kind = kind(state)?;
     if kind == "v" {
         return Ok(());
+    }
+    if kind == "d" && state.len()? > 4 {
+        let ty = state.get_item(4)?;
+        if !ty.is_none() {
+            cfg.set_key_type(id, ConfigValue::Object(super::opaque(&ty)?));
+        }
     }
     for (index, item) in state.get_item(1)?.try_iter()?.enumerate() {
         let item = item?;

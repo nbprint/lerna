@@ -123,6 +123,7 @@ pub(crate) struct Node {
     pub(crate) parent: Option<NodeId>,
     /// The original key of a dict entry whose key is not a string.
     pub(crate) typed_key: Option<ConfigValue>,
+    key_type: Option<Box<ConfigValue>>,
     /// The key of a node that its parent does not list.
     pub(crate) detached_key: Option<ConfigValue>,
     pub(crate) spec: TypeSpec,
@@ -325,6 +326,7 @@ impl Config {
         self.nodes.push(Node {
             parent: None,
             typed_key: None,
+            key_type: None,
             detached_key: None,
             spec,
             flags: Flags::new(),
@@ -803,6 +805,14 @@ impl Config {
     /// The original key of a dict entry whose key is not a string.
     pub fn typed_key(&self, id: NodeId) -> Option<&ConfigValue> {
         self.node(id).typed_key.as_ref()
+    }
+
+    pub fn key_type(&self, id: NodeId) -> Option<&ConfigValue> {
+        self.node(id).key_type.as_deref()
+    }
+
+    pub fn set_key_type(&mut self, id: NodeId, key_type: ConfigValue) {
+        self.nodes[id.0].key_type = Some(Box::new(key_type));
     }
 
     /// The item stored under a dict key or a list index, without resolving it.

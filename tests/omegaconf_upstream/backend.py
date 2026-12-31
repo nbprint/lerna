@@ -34,9 +34,10 @@ def convert(value):
         return replacements[id(value)]
     if isinstance(value, PythonContainer):
         data = PythonOmegaConf.to_container(value, resolve=False)
-        cls = rust.DictConfig if PythonOmegaConf.is_dict(value) else rust.ListConfig
         meta = value._metadata
-        return cls(data, ref_type=meta.ref_type, element_type=meta.element_type, is_optional=meta.optional, flags=meta.flags)
+        if PythonOmegaConf.is_dict(value):
+            return rust.DictConfig(data, key_type=meta.key_type, ref_type=meta.ref_type, element_type=meta.element_type, is_optional=meta.optional, flags=meta.flags)
+        return rust.ListConfig(data, ref_type=meta.ref_type, element_type=meta.element_type, is_optional=meta.optional, flags=meta.flags)
     if type(value) is dict:
         return {k: convert(v) for k, v in value.items()}
     if type(value) in (tuple, list):
