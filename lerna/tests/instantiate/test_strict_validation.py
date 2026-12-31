@@ -505,7 +505,7 @@ def test_optional_sequence_accepts_explicit_null_override() -> None:
 @mark.parametrize("key", [param("values", marks=mark.skipif(not hasattr(OmegaConf, "is_tuple"), reason="OmegaConf lacks TupleConfig")), "pair"])
 def test_optional_sequence_accepts_cross_kind_null_override(key: str) -> None:
     if key == "values":
-        from omegaconf import TupleConfig
+        from lerna.omegaconf import TupleConfig
 
         value = TupleConfig(None)
     else:

@@ -8,6 +8,7 @@ use super::config::{convert, err, Config, Content, NodeId, Resolved, Type};
 use super::errors::{ErrorKind, OmegaConfError, Result};
 use super::grammar::{self, insert_key, Element, Interpolation, Part};
 use super::resolvers::{self, ResolverContext};
+use super::schema::Input;
 use super::text::py_str;
 use crate::config::{ConfigDict, ConfigValue};
 
@@ -89,7 +90,12 @@ impl Config {
         // A typed value node validates what its interpolation resolves to.
         if matches!(
             node.spec.ty,
-            Type::Any | Type::Dict(_) | Type::List(_) | Type::Struct(_)
+            Type::Any
+                | Type::Dict(_)
+                | Type::List(_)
+                | Type::Tuple(_)
+                | Type::VariadicTuple(_)
+                | Type::Struct(_)
         ) {
             return Ok(resolved);
         }
@@ -497,13 +503,53 @@ impl Config {
         self.set_resolved(&values)
     }
 
+    // ConfigValue collapses tuples into lists. Keep the input shape when copying
+    // a resolved container, including tuples nested inside a mapping.
+    fn resolved_input(&self, id: NodeId, active: &mut Memo) -> Result<Input> {
+        let target = match self.deref(id)? {
+            Resolved::Value(value) => return Ok(Input::Value(value)),
+            Resolved::Node(target) => target,
+        };
+        if !active.insert(target) {
+            return Err(err(
+                ErrorKind::InterpolationResolution,
+                "Recursive interpolation detected",
+            ));
+        }
+        let result = match &self.node(target).content {
+            Content::List(children) => {
+                let items = children
+                    .iter()
+                    .map(|child| self.resolved_input(*child, active))
+                    .collect::<Result<_>>()?;
+                if self.is_tuple(target) {
+                    Input::Tuple(items)
+                } else {
+                    Input::List(items)
+                }
+            }
+            Content::Dict(children) => Input::Dict(
+                children
+                    .iter()
+                    .map(|(name, child)| {
+                        let key = self
+                            .typed_key(*child)
+                            .cloned()
+                            .unwrap_or_else(|| ConfigValue::String(name.clone()));
+                        Ok((key, self.resolved_input(*child, active)?))
+                    })
+                    .collect::<Result<_>>()?,
+            ),
+            _ => self.to_input(target),
+        };
+        active.remove(&target);
+        Ok(result)
+    }
+
     /// The value of every interpolation below `id`, with the container and the key
     /// that hold it. Reading and writing are separate steps so that a resolver can
     /// read the config while it is being resolved.
-    pub fn resolved_interpolations(
-        &self,
-        id: NodeId,
-    ) -> Result<Vec<(NodeId, String, ConfigValue)>> {
+    pub fn resolved_interpolations(&self, id: NodeId) -> Result<Vec<(NodeId, String, Input)>> {
         let mut values = Vec::new();
         let mut pending = vec![id];
         while let Some(container) = pending.pop() {
@@ -515,10 +561,10 @@ impl Config {
                     pending.push(child);
                     continue;
                 }
-                let value = match self.deref(child).and_then(|resolved| self.plain(&resolved)) {
+                let value = match self.resolved_input(child, &mut Memo::new()) {
                     Ok(value) => value,
                     Err(e) if e.kind == ErrorKind::InterpolationToMissingValue => {
-                        ConfigValue::Missing
+                        Input::Value(ConfigValue::Missing)
                     }
                     Err(e) => return Err(e),
                 };
@@ -529,9 +575,18 @@ impl Config {
     }
 
     /// Store the values that [`Config::resolved_interpolations`] found.
-    pub fn set_resolved(&mut self, values: &[(NodeId, String, ConfigValue)]) -> Result<()> {
+    pub fn set_resolved(&mut self, values: &[(NodeId, String, Input)]) -> Result<()> {
         for (container, key, value) in values {
-            self.set(*container, key, value)?;
+            if self.is_tuple(*container) {
+                // Resolution fills existing slots without exposing a mutable sequence.
+                self.check_writable(*container)?;
+                let child = self.child(*container, key).ok_or_else(|| {
+                    err(ErrorKind::ConfigIndex, format!("Missing tuple index {key}"))
+                })?;
+                self.assign_input(child, value)?;
+            } else {
+                self.set_input(*container, key, value)?;
+            }
         }
         Ok(())
     }

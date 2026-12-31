@@ -20,7 +20,7 @@ use super::{
     active_tree, key_of, leaf_to_py, new_config, node_of, node_view, opaque, read,
     resolved_to_py,
     to_py_err, to_value, to_value_with, view_of,
-    write, MissingMandatoryValue, PyDictConfig, PyListConfig, PyTree,
+    write, MissingMandatoryValue, PyDictConfig, PyListConfig, PyTree, PyTupleConfig,
 };
 use crate::config::config_value_to_py;
 
@@ -134,6 +134,7 @@ pub(crate) fn construct(
 /// How `to_container` returns the instances of structured configs.
 #[derive(Clone, Copy, PartialEq)]
 enum StructMode {
+    Raw,
     Dict,
     DictConfig,
     Instantiate,
@@ -209,9 +210,12 @@ fn node_to_py(
                 list.append(node_to_py(py, tree, cfg, child, mode)?)?;
             }
         }
+        if cfg.is_tuple(id) {
+            return Ok(list.to_tuple().into_any().unbind());
+        }
         return Ok(list.into_any().unbind());
     }
-    if mode.enum_to_str && matches!(cfg.object_type(id), Some(ObjectType::Enum(_))) {
+    if mode.structs == StructMode::Raw || (mode.enum_to_str && matches!(cfg.object_type(id), Some(ObjectType::Enum(_)))) {
         as_written(id)
     } else {
         leaf_to_py(py, cfg, id)
@@ -398,7 +402,7 @@ impl PyOmegaConf {
                 obj.clone().unbind()
             } else if obj.is_instance_of::<PyDict>() {
                 py.get_type::<PyDict>().into_any().unbind()
-            } else if obj.is_instance_of::<PyList>() || obj.is_instance_of::<PyTuple>() {
+            } else if obj.is_instance_of::<PyList>() {
                 py.get_type::<PyList>().into_any().unbind()
             } else {
                 obj.get_type().into_any().unbind()
@@ -422,6 +426,8 @@ impl PyOmegaConf {
                     _ => None,
                 };
                 Ok(cls.unwrap_or_else(|| py.get_type::<PyDict>().into_any().unbind()))
+            } else if cfg.is_tuple(node) {
+                Ok(py.get_type::<PyTuple>().into_any().unbind())
             } else if cfg.is_list(node) {
                 Ok(py.get_type::<PyList>().into_any().unbind())
             } else {
@@ -499,7 +505,12 @@ impl PyOmegaConf {
         let raw = |obj: &Bound<'_, PyAny>| {
             let (tree, id) = view_of(obj)?;
             read(py, &tree, |cfg| {
-                config_value_to_py(py, &cfg.to_container(id, false, false).map_err(to_py_err)?)
+                node_to_py(py, &tree, cfg, id, &Plain {
+                    resolve: false,
+                    throw_on_missing: false,
+                    enum_to_str: false,
+                    structs: StructMode::Raw,
+                })
             })
         };
         raw(cfg1)?.bind(py).eq(raw(cfg2)?)
@@ -645,7 +656,17 @@ impl PyOmegaConf {
 
     #[staticmethod]
     fn is_config(obj: &Bound<'_, PyAny>) -> bool {
-        obj.is_instance_of::<PyDictConfig>() || obj.is_instance_of::<PyListConfig>()
+        obj.is_instance_of::<PyDictConfig>() || Self::is_sequence(obj)
+    }
+
+    #[staticmethod]
+    fn is_tuple(obj: &Bound<'_, PyAny>) -> bool {
+        obj.is_instance_of::<PyTupleConfig>()
+    }
+
+    #[staticmethod]
+    fn is_sequence(obj: &Bound<'_, PyAny>) -> bool {
+        Self::is_tuple(obj) || Self::is_list(obj)
     }
 
     #[staticmethod]
@@ -871,7 +892,7 @@ impl PyOmegaConf {
 
 /// The name of a dict key or the position of a list index, for a child lookup.
 fn item_name(cfg: &Bound<'_, PyAny>, key: &Bound<'_, PyAny>) -> PyResult<String> {
-    if cfg.is_instance_of::<PyListConfig>() {
+    if PyOmegaConf::is_sequence(cfg) {
         let index: isize = key.extract()?;
         let position = if index < 0 {
             index + cfg.len()? as isize

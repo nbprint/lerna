@@ -38,6 +38,11 @@ impl PyDictConfig {
                 if err.kind == ErrorKind::ConfigKey {
                     if let Some(ObjectType::Struct(reference)) = cfg.object_type(id) {
                         err.message = format!("Key '{name}' not in '{}'", reference.name());
+                        if let Ok(suggestion) = super::schema::helper(py)
+                            .and_then(|module| module.call_method1("key_suggestion", (name, cfg.keys(id))))
+                        {
+                            err.message.push_str(&suggestion.to_string());
+                        }
                     }
                 }
                 super::error_at(py, cfg, id, name, err)

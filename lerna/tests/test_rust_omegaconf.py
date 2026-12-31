@@ -104,6 +104,55 @@ class TestDictConfigBasic:
             _ = cfg["nonexistent"]
 
 
+class TestTupleConfig:
+    def test_nested_tuple(self) -> None:
+        cfg = OmegaConf.create({"n": 3, "pair": ("${n}", [4])})
+        pair = cfg.pair
+        assert isinstance(pair, rust_omegaconf.TupleConfig)
+        assert OmegaConf.is_tuple(pair) and OmegaConf.is_sequence(pair) and not OmegaConf.is_list(pair)
+        assert OmegaConf.get_type(pair) is tuple
+        assert pair[0] == 3 and pair[-1] == [4]
+        assert OmegaConf.to_container(cfg, resolve=True) == {"n": 3, "pair": (3, [4])}
+        assert OmegaConf.to_container(pickle.loads(pickle.dumps(cfg))) == {"n": 3, "pair": ("${n}", [4])}
+        assert copy.deepcopy(pair)._get_parent() is cfg
+        cfg.alias = "${pair}"
+        OmegaConf.resolve(cfg)
+        assert OmegaConf.to_container(cfg.pair) == (3, [4])
+        assert OmegaConf.is_tuple(cfg.alias)
+
+    def test_tuple_operations(self) -> None:
+        pair = OmegaConf.create((1, 2))
+        assert pair == (1, 2) and pair != [1, 2]
+        assert not OmegaConf.structural_equality(pair, OmegaConf.create([1, 2]))
+        with pytest.raises(rust_omegaconf.ValidationError):
+            OmegaConf.create(("???",))
+        assert OmegaConf.is_tuple(pair[::-1]) and pair[::-1] == (2, 1)
+        assert pair + (3,) == (1, 2, 3)
+        assert 2 * pair == (1, 2, 1, 2)
+        with pytest.raises(TypeError, match="immutable"):
+            pair[0] = 5
+        with pytest.raises(TypeError, match="immutable"):
+            pair.append(5)
+        with pytest.raises(TypeError, match="immutable"):
+            OmegaConf.update(pair, "0", 5)
+        assert OmegaConf.merge(pair, [3, 4]) == (3, 4)
+
+    def test_typed_tuple(self) -> None:
+        @dataclass
+        class Record:
+            pair: tuple[int, str] = (1, "a")
+            values: tuple[int, ...] | None = None
+
+        cfg = OmegaConf.structured(Record)
+        assert OmegaConf.is_tuple(cfg.pair)
+        assert OmegaConf.is_tuple(cfg._get_node("values"))
+        assert OmegaConf.merge(cfg, {"pair": ["2", 3]}).pair == (2, "3")
+        with pytest.raises(rust_omegaconf.ValidationError):
+            cfg.pair = (1,)
+        with pytest.raises(rust_omegaconf.ValidationError):
+            cfg.pair = ("bad", "a")
+
+
 class TestListConfigBasic:
     """Basic ListConfig tests."""
 

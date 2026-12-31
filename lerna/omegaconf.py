@@ -41,6 +41,9 @@ if TYPE_CHECKING or BACKEND == "python":
     )
     from omegaconf.omegaconf import _select_one
 
+    if hasattr(OmegaConf, "is_tuple"):
+        from omegaconf import TupleConfig  # ty: ignore[missing-module-member]
+
     try:
         from omegaconf._validation_context import _schema_validation  # ty: ignore[import-not-found]
         from omegaconf.experimental import _validate  # ty: ignore[import-not-found]
@@ -65,6 +68,7 @@ else:
         OmegaConfBaseException,
         ReadonlyConfigError,
         SCMode,
+        TupleConfig,
         UnsupportedValueType,
         ValidationError,
         _get_value,
@@ -119,3 +123,6 @@ __all__ = [
     "split_key",
     "type_str",
 ]
+
+if hasattr(OmegaConf, "is_tuple"):
+    __all__ += ["TupleConfig"]

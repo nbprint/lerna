@@ -6,7 +6,7 @@ use pyo3::exceptions::{
     PyAttributeError, PyIndexError, PyKeyError, PyTypeError, PyValueError,
 };
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList, PyString};
+use pyo3::types::{PyDict, PyList, PyString, PyTuple};
 
 use lerna::config::ConfigValue;
 use lerna::omegaconf::{Config, NodeId, ObjectType, Resolved, Type, TypeSpec};
@@ -361,6 +361,11 @@ fn py_type(py: Python<'_>, ty: &Type) -> PyResult<Py<PyAny>> {
         Type::Str => builtins.getattr("str")?.unbind(),
         Type::Path => py.import("pathlib")?.getattr("Path")?.unbind(),
         Type::List(spec) => typing.getattr("List")?.get_item(element(spec)?)?.unbind(),
+        Type::VariadicTuple(spec) => typing.getattr("Tuple")?.get_item((element(spec)?, py.Ellipsis()))?.unbind(),
+        Type::Tuple(fields) => {
+            let args = fields.iter().map(element).collect::<PyResult<Vec<_>>>()?;
+            typing.getattr("Tuple")?.get_item(PyTuple::new(py, args)?)?.unbind()
+        }
         Type::Dict(spec) => typing
             .getattr("Dict")?
             .get_item((builtins.getattr("str")?, element(spec)?))?
@@ -386,7 +391,12 @@ impl PyMetadata {
     #[getter]
     fn ref_type(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let (tree, id) = locate(py, &self.tree, self.id)?;
-        read(py, &tree, |cfg| py_type(py, &cfg.spec(id).ty))
+        read(py, &tree, |cfg| {
+            if cfg.is_tuple(id) && cfg.spec(id).ty == Type::Any {
+                return py_type(py, &Type::VariadicTuple(Box::new(TypeSpec::any())));
+            }
+            py_type(py, &cfg.spec(id).ty)
+        })
     }
 
     /// The class of a structured config, `dict` or `list` for a plain container, and
@@ -403,7 +413,7 @@ impl PyMetadata {
                     return Ok(cls);
                 }
             }
-            let name = if cfg.is_dict(id) { "dict" } else { "list" };
+            let name = if cfg.is_dict(id) { "dict" } else if cfg.is_tuple(id) { "tuple" } else { "list" };
             Ok(py.import("builtins")?.getattr(name)?.unbind())
         })
     }

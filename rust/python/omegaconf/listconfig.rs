@@ -80,12 +80,7 @@ impl PyListConfig {
         Ok(PyClassInitializer::from(PyContainer {}).add_subclass(Self { tree, id }))
     }
 
-    fn _is_tuple(&self, py: Python<'_>) -> PyResult<bool> {
-        let (tree, id) = self.at(py)?;
-        read(py, &tree, |cfg| Ok(cfg.object_type(id) == Some(lerna::omegaconf::ObjectType::Tuple)))
-    }
-
-    fn __getitem__(&self, py: Python<'_>, index: isize) -> PyResult<Py<PyAny>> {
+    pub(super) fn __getitem__(&self, py: Python<'_>, index: isize) -> PyResult<Py<PyAny>> {
         let (tree, id) = self.at(py)?;
         let position = self.position(py, index)?;
         read(py, &tree, |cfg| {
@@ -109,12 +104,12 @@ impl PyListConfig {
         write(py, &tree, |cfg| cfg.delete(id, &position))
     }
 
-    fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
+    pub(super) fn __len__(&self, py: Python<'_>) -> PyResult<usize> {
         let (tree, id) = self.at(py)?;
         read(py, &tree, |cfg| Ok(cfg.len(id)))
     }
 
-    fn __iter__(&self, py: Python<'_>) -> PyResult<Py<PyIterator>> {
+    pub(super) fn __iter__(&self, py: Python<'_>) -> PyResult<Py<PyIterator>> {
         let items = self.items(py)?;
         Ok(PyList::new(py, items)?.try_iter()?.unbind())
     }
@@ -162,7 +157,7 @@ impl PyListConfig {
 
     /// Equal to a list, a tuple or a config holding the same values. Interpolations
     /// are compared by what they resolve to, or as written when one does not resolve.
-    fn __eq__(&self, py: Python<'_>, other: &Bound<'_, PyAny>) -> PyResult<bool> {
+    pub(super) fn __eq__(&self, py: Python<'_>, other: &Bound<'_, PyAny>) -> PyResult<bool> {
         let (tree, id) = self.at(py)?;
         equals(py, &tree, id, other)
     }
@@ -192,7 +187,7 @@ impl PyListConfig {
 
     /// The position of the first item equal to `value`.
     #[pyo3(signature = (value, start=0, stop=None))]
-    fn index(
+    pub(super) fn index(
         &self,
         py: Python<'_>,
         value: &Bound<'_, PyAny>,
@@ -209,7 +204,7 @@ impl PyListConfig {
         Err(PyValueError::new_err("Item not found in ListConfig"))
     }
 
-    fn count(&self, py: Python<'_>, value: &Bound<'_, PyAny>) -> PyResult<usize> {
+    pub(super) fn count(&self, py: Python<'_>, value: &Bound<'_, PyAny>) -> PyResult<usize> {
         let mut count = 0;
         for item in self.items(py)? {
             if item.bind(py).eq(value)? {
@@ -258,7 +253,7 @@ impl PyListConfig {
 
     /// The item at `index`, or `default` when its value is missing.
     #[pyo3(signature = (index, default=None))]
-    fn get(&self, py: Python<'_>, index: isize, default: Option<Py<PyAny>>) -> PyResult<Py<PyAny>> {
+    pub(super) fn get(&self, py: Python<'_>, index: isize, default: Option<Py<PyAny>>) -> PyResult<Py<PyAny>> {
         match self.__getitem__(py, index) {
             Err(error) if error.is_instance_of::<MissingMandatoryValue>(py) => {
                 Ok(default.unwrap_or_else(|| py.None()))
@@ -268,7 +263,7 @@ impl PyListConfig {
     }
 
     /// A copy of this config and everything below it.
-    fn copy(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+    pub(super) fn copy(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let (tree, id) = self.at(py)?;
         deep_copy(py, &tree, id)
     }
@@ -281,7 +276,7 @@ impl PyListConfig {
         self.copy(py)
     }
 
-    fn __reduce__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
+    pub(super) fn __reduce__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
         let (tree, id) = self.at(py)?;
         reduce(py, &tree, id)
     }
@@ -328,7 +323,7 @@ impl PyListConfig {
     /// The items. Without `resolve` an item is given as it is stored: an
     /// interpolation as written, a container as its node.
     #[pyo3(signature = (resolve=true))]
-    fn _iter_ex(&self, py: Python<'_>, resolve: bool) -> PyResult<Py<PyIterator>> {
+    pub(super) fn _iter_ex(&self, py: Python<'_>, resolve: bool) -> PyResult<Py<PyIterator>> {
         let (tree, id) = self.at(py)?;
         let items = if resolve {
             self.items(py)?
