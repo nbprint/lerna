@@ -67,6 +67,10 @@ pub(crate) fn any_view(
 
 pub(crate) fn parent(py: Python<'_>, tree: &Py<PyTree>, id: NodeId) -> PyResult<Option<Py<PyAny>>> {
     read(py, tree, |cfg| {
+        if id == cfg.root() && cfg.parent(id).is_none() {
+            let owner = tree.bind(py).try_borrow()?;
+            return Ok(owner.computed_parent.as_ref().map(|parent| parent.clone_ref(py)));
+        }
         cfg.parent(id)
             .map(|parent| any_view(py, tree.clone_ref(py), cfg, parent))
             .transpose()
@@ -93,7 +97,11 @@ pub(crate) fn full_key(
     id: NodeId,
     key: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<String> {
-    let (base, is_list) = read(py, tree, |cfg| Ok((cfg.full_key(id), cfg.is_list(id))))?;
+    let (base, is_list) = read(py, tree, |cfg| Ok((cfg.checked_full_key(id), cfg.is_list(id))))?;
+    let base = base.ok_or_else(|| {
+        let key = key.map_or_else(|| "None".to_owned(), |key| key.to_string());
+        super::OmegaConfBaseException::new_err(format!("Cycle when iterating over parents of key `{key}`"))
+    })?;
     Ok(match key.filter(|key| !key.is_none()) {
         None => base,
         Some(key) if is_list => format!("{base}[{}]", key.str()?),
@@ -466,6 +474,11 @@ macro_rules! node_methods {
     ($class:ty) => {
         #[pymethods]
         impl $class {
+            #[getter]
+            fn _parent(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
+                self._get_parent(py)
+            }
+
             fn _get_parent(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
                 let (tree, id) = self.at(py)?;
                 $crate::omegaconf::node::parent(py, &tree, id)

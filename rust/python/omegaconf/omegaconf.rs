@@ -707,7 +707,7 @@ impl PyOmegaConf {
                 Some(Resolved::Node(node)) if cfg.is_missing(node) => {
                     Ok(default.unwrap_or_else(|| py.None()))
                 }
-                Some(resolved) => resolved_to_py(py, &tree, cfg, resolved),
+                Some(resolved) => resolved_to_py(py, &tree, cfg, id, resolved),
                 None => Ok(default.unwrap_or_else(|| py.None())),
             }
         })
@@ -843,6 +843,12 @@ impl PyOmegaConf {
                     }
                 }
                 let out = resolver.call(py, PyTuple::new(py, args)?, Some(&nodes))?;
+                // Expanding a returned parent would evaluate this resolver again.
+                if let Ok((tree, _)) = view_of(out.bind(py)) {
+                    if active_tree(py, ctx.config).is_some_and(|active| active.is(&tree)) {
+                        return Ok(ConfigValue::Object(opaque(out.bind(py))?));
+                    }
+                }
                 // A resolver can return a value of any type.
                 to_value_with(out.bind(py), true)
             })

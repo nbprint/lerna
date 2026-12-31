@@ -239,7 +239,14 @@ fn dict_input(name: &str, ctx: &ResolverContext<'_>, args: &[ConfigValue]) -> Re
     let found = ctx
         .select(key, true)?
         .ok_or_else(|| err(ErrorKind::ConfigKey, format!("Key not found: '{key}'")))?;
-    match ctx.config.plain(&found)? {
+    // Reading keys must not evaluate any values, including the resolver itself.
+    let value = match found {
+        Resolved::Node(id) if name == "oc.dict.keys" => {
+            ctx.config.to_container(id, false, false)?
+        }
+        _ => ctx.config.plain(&found)?,
+    };
+    match value {
         value @ ConfigValue::Dict(_) => Ok(value),
         other => Err(err(
             ErrorKind::ConfigType,

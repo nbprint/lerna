@@ -13,11 +13,7 @@ use super::flags::Flags;
 impl Config {
     /// The topmost ancestor of a node.
     pub fn root_of(&self, id: NodeId) -> NodeId {
-        let mut current = id;
-        while let Some(parent) = self.node(current).parent {
-            current = parent;
-        }
-        current
+        self.ancestors(id).last().unwrap_or(id)
     }
 
     /// The key of a node in its parent: a dict key, a list index, or the key given

@@ -1,4 +1,0 @@
-tests/interpolation/built_in_resolvers/test_oc_dict.py::test_dict_keys[select_keys_of_root]
-tests/interpolation/test_custom_resolvers.py::test_resolver_with_parent
-tests/interpolation/test_custom_resolvers.py::test_resolver_with_root
-tests/test_errors.py::test_cycle_when_iterating_over_parents

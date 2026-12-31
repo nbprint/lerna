@@ -156,6 +156,8 @@ pub(crate) fn to_py_err(error: OmegaConfError) -> PyErr {
 #[pyclass(name = "_ConfigTree")]
 pub struct PyTree {
     pub cfg: Config,
+    // Resolver results have a separate tree and no slot in the source container.
+    computed_parent: Option<Py<PyAny>>,
     // Views own the tree, so the reverse links must not keep them alive.
     views: Mutex<HashMap<NodeId, Py<PyWeakrefReference>>>,
     /// Set once the nodes of this tree have moved into another tree: that tree, and
@@ -169,6 +171,7 @@ impl PyTree {
     pub(crate) fn new(cfg: Config) -> Self {
         Self {
             cfg,
+            computed_parent: None,
             views: Mutex::default(),
             moved: None,
             attributes: PyOnceLock::new(),
@@ -354,6 +357,7 @@ pub(crate) fn resolved_to_py(
     py: Python<'_>,
     tree: &Py<PyTree>,
     cfg: &Config,
+    parent: NodeId,
     resolved: Resolved,
 ) -> PyResult<Py<PyAny>> {
     match resolved {
@@ -364,7 +368,11 @@ pub(crate) fn resolved_to_py(
         Resolved::Value(value @ (ConfigValue::Dict(_) | ConfigValue::List(_))) => {
             let mut computed = Config::new(value).map_err(to_py_err)?;
             computed.set_flag(computed.root(), "readonly", Some(true));
-            new_config(py, computed)
+            let root = computed.root();
+            let mut owner = PyTree::new(computed);
+            owner.computed_parent = Some(node_view(py, tree.clone_ref(py), cfg, parent)?);
+            let result = Py::new(py, owner)?;
+            read(py, &result, |cfg| node_view(py, result.clone_ref(py), cfg, root))
         }
         Resolved::Value(value) => scalar_to_py(py, &value),
     }
