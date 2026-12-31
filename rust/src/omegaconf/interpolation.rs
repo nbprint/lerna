@@ -130,9 +130,20 @@ impl Config {
                         Resolved::Node(id) => self.to_container(id, false, false)?,
                         Resolved::Value(value) => value,
                     };
-                    out.push_str(&py_str(&value));
+                    if let Some(literal) = value.escaped_missing() {
+                        out.push_str(literal);
+                    } else {
+                        out.push_str(&py_str(&value));
+                    }
                 }
             }
+        }
+        // The interpolated text is a literal, even when it spells a missing marker.
+        if out
+            .strip_suffix("???")
+            .is_some_and(|prefix| prefix.bytes().all(|b| b == b'\\'))
+        {
+            out.insert(0, '\\');
         }
         Ok(Resolved::Value(ConfigValue::String(out)))
     }

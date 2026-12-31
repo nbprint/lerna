@@ -162,7 +162,7 @@ fn node_to_py(
         }
         return match cfg.deref(id).map_err(to_py_err)? {
             Resolved::Node(target) => node_to_py(py, tree, cfg, target, mode),
-            Resolved::Value(value) => config_value_to_py(py, &value),
+            Resolved::Value(value) => super::scalar_to_py(py, &value),
         };
     }
     if cfg.is_missing(id) && mode.throw_on_missing {
@@ -493,26 +493,39 @@ impl PyOmegaConf {
             .map_err(|e| PyIOError::new_err(format!("Failed to write '{}': {e}", path.display())))
     }
 
-    /// Whether the value at `key` is missing, directly or through an interpolation.
+    /// Compare raw content without invoking resolvers or decoding escaped markers.
     #[staticmethod]
+    fn structural_equality(py: Python<'_>, cfg1: &Bound<'_, PyAny>, cfg2: &Bound<'_, PyAny>) -> PyResult<bool> {
+        let raw = |obj: &Bound<'_, PyAny>| {
+            let (tree, id) = view_of(obj)?;
+            read(py, &tree, |cfg| {
+                config_value_to_py(py, &cfg.to_container(id, false, false).map_err(to_py_err)?)
+            })
+        };
+        raw(cfg1)?.bind(py).eq(raw(cfg2)?)
+    }
+
+    /// Check the stored marker without resolving interpolations or calling resolvers.
+    #[staticmethod]
+    #[pyo3(signature = (cfg, key=None))]
     fn is_missing(
         py: Python<'_>,
         cfg: &Bound<'_, PyAny>,
-        key: &Bound<'_, PyAny>,
+        key: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<bool> {
+        let Some(key) = key else {
+            if let Ok((tree, id)) = node_of(cfg) {
+                return read(py, &tree, |cfg| Ok(cfg.is_missing(id)));
+            }
+            return Ok(cfg.is_instance_of::<PyString>()
+                && cfg.eq("???")?
+                && !super::escaped_missing(cfg)?
+                && !cfg.is_instance(&py.import("enum")?.getattr("Enum")?)?);
+        };
         let (tree, id) = view_of(cfg)?;
         let name = item_name(cfg, key)?;
         read(py, &tree, |cfg| {
-            let Some(child) = cfg.child(id, &name) else {
-                return Ok(false);
-            };
-            Ok(match cfg.deref(child) {
-                Ok(_) => false,
-                Err(error) => matches!(
-                    error.kind,
-                    ErrorKind::MissingMandatoryValue | ErrorKind::InterpolationToMissingValue
-                ),
-            })
+            Ok(cfg.child(id, &name).is_some_and(|child| cfg.is_missing(child)))
         })
     }
 
@@ -787,7 +800,7 @@ impl PyOmegaConf {
             Python::attach(|py| {
                 let args: Vec<Py<PyAny>> = args
                     .iter()
-                    .map(|arg| config_value_to_py(py, arg))
+                    .map(|arg| super::scalar_to_py(py, arg))
                     .collect::<PyResult<_>>()?;
                 let nodes = PyDict::new(py);
                 if parent || node || root {

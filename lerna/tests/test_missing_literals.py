@@ -306,7 +306,7 @@ def test_delete_container_resolves_literals_without_mutating_config() -> None:
 def test_cli_output_and_saved_config_roundtrip(tmp_path: Path) -> None:
     script = tmp_path / "app.py"
     script.write_text(
-        "import lerna\nfrom omegaconf import OmegaConf\n@lerna.main(config_path=None)\ndef app(cfg):\n    print(OmegaConf.to_yaml(cfg))\napp()\n"
+        "import lerna\nfrom lerna.omegaconf import OmegaConf\n@lerna.main(config_path=None)\ndef app(cfg):\n    print(OmegaConf.to_yaml(cfg))\napp()\n"
     )
     overrides = [r"+literal=\???", r"+backslash=\\\\???", "+missing=???"]
     output, _ = run_python_script([str(script), *overrides, "--cfg", "job"], allow_warnings=True)

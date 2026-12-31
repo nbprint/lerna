@@ -13,6 +13,10 @@ import types
 import typing
 
 
+class _EscapedMissing(str):
+    """A decoded literal that must not be parsed again on assignment."""
+
+
 class SCMode(enum.Enum):
     DICT = 1
     DICT_CONFIG = 2

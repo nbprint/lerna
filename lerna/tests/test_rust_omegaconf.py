@@ -261,6 +261,38 @@ class TestValueTypes:
 class TestMissing:
     """Tests for MISSING value handling."""
 
+    def test_structural_equality_preserves_missing_literals(self) -> None:
+        cfg = OmegaConf.create({"m": r"\???", "ref": "${unknown:}"})
+        assert not OmegaConf.structural_equality(cfg, OmegaConf.create({"m": "???", "ref": "${unknown:}"}))
+        assert OmegaConf.structural_equality(cfg, OmegaConf.create(OmegaConf.to_container(cfg)))
+        literal = pickle.loads(pickle.dumps(cfg.m))
+        assert literal == "???" and not OmegaConf.is_missing(literal)
+
+    def test_interpolate_missing_literal_as_text(self) -> None:
+        cfg = OmegaConf.create({"m": r"\???", "empty": "", "s": "prefix-${m}", "ref": "${empty}${m}"})
+        for node in (cfg, OmegaConf.create(OmegaConf.to_yaml(cfg, resolve=True))):
+            assert node.s == "prefix-???"
+            assert node.ref == "???" and not OmegaConf.is_missing(node.ref)
+
+    def test_detached_missing(self) -> None:
+        cfg = OmegaConf.create({"m": "???"})
+        assert OmegaConf.is_missing("???")
+        assert OmegaConf.is_missing(cfg._get_node("m"))
+        assert not OmegaConf.is_missing(None)
+        assert not OmegaConf.is_missing(r"\???")
+        assert not OmegaConf.is_missing(cfg)
+
+    def test_missing_check_does_not_resolve(self) -> None:
+        calls = []
+        OmegaConf.register_new_resolver("missing_check", lambda: calls.append(1))
+        try:
+            cfg = OmegaConf.create({"m": "???", "alias": "${m}", "custom": "${missing_check:}"})
+            assert not OmegaConf.is_missing(cfg, "alias")
+            assert not OmegaConf.is_missing(cfg, "custom")
+            assert not calls
+        finally:
+            OmegaConf.clear_resolver("missing_check")
+
     def test_missing_raises(self) -> None:
         from lerna.lerna import MissingMandatoryValue
 
