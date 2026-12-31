@@ -59,7 +59,7 @@ pub(crate) fn is_structured(obj: &Bound<'_, PyAny>) -> PyResult<bool> {
         .extract()
 }
 
-fn is_enum_member(obj: &Bound<'_, PyAny>) -> PyResult<bool> {
+pub(super) fn is_enum_member(obj: &Bound<'_, PyAny>) -> PyResult<bool> {
     let enum_class = helper(obj.py())?.getattr("enum")?.getattr("Enum")?;
     obj.is_instance(&enum_class)
 }

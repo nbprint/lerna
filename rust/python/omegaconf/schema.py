@@ -13,9 +13,28 @@ import sys
 import types
 import typing
 
+# Registered by the extension after loading this module.
+KeyValidationError: type[ValueError]
+
 
 class _EscapedMissing(str):
     """A decoded literal that must not be parsed again on assignment."""
+
+
+def normalize_key(key_type, key):
+    if key_type is typing.Any or isinstance(key, key_type):
+        return key
+    if key_type is bool and key in (0, 1):
+        return bool(key)
+    if issubclass(key_type, enum.Enum):
+        try:
+            if type(key) is str:
+                return key_type[key.removeprefix(key_type.__name__ + ".")]
+            if type(key) is int:
+                return key_type(key)
+        except (ValueError, KeyError):
+            pass
+    raise KeyValidationError(f"Key {key} ({type(key).__name__}) is incompatible with ({key_type.__name__})")
 
 
 def key_suggestion(key, keys):

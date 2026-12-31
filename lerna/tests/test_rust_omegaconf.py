@@ -30,7 +30,31 @@ class TestDictConfigBasic:
     def test_create_empty(self) -> None:
         cfg = DictConfig()
         assert len(cfg) == 0
-        assert cfg.keys() == []
+        assert cfg.keys() == {}.keys()
+
+    def test_typed_keys(self) -> None:
+        cfg = DictConfig({1: "a"}, key_type=int)
+        assert cfg[True] == "a"
+        for node in (cfg, copy.deepcopy(cfg), pickle.loads(pickle.dumps(cfg))):
+            assert node._metadata.key_type is int
+            with pytest.raises(rust_omegaconf.KeyValidationError):
+                node["1"] = "b"
+            assert "1" not in node
+            assert node.keys() == {1: "a"}.keys()
+        with pytest.raises(rust_omegaconf.KeyValidationError):
+            DictConfig({"1": 1}, key_type=int)
+
+    def test_bytes_and_enum_keys(self) -> None:
+        class Color(enum.Enum):
+            RED = 1
+            GREEN = 2
+
+        cfg = DictConfig({"RED": 1}, key_type=Color)
+        cfg[2] = 3
+        assert cfg[Color.RED] == 1 and cfg["GREEN"] == 3
+        assert OmegaConf.to_container(cfg) == {Color.RED: 1, Color.GREEN: 3}
+        data = {b"a": 1, b"b": 2, "a": 3, Color.RED: 4, Color.GREEN: 5}
+        assert OmegaConf.to_container(OmegaConf.create(data)) == data
 
     def test_create_with_dict(self) -> None:
         cfg = DictConfig({"a": 1, "b": 2})

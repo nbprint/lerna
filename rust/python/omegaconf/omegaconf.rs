@@ -907,6 +907,9 @@ fn item_name(cfg: &Bound<'_, PyAny>, key: &Bound<'_, PyAny>) -> PyResult<String>
         };
         return Ok(position.to_string());
     }
+    if let Ok(dict) = cfg.cast::<PyDictConfig>() {
+        return Ok(dict.get().normalize(cfg.py(), key)?.0);
+    }
     Ok(key_of(key)?.0)
 }
 

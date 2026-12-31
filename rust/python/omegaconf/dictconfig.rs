@@ -3,11 +3,12 @@
 
 use std::collections::HashMap;
 
-use pyo3::exceptions::{PyKeyError, PyTypeError};
+use pyo3::exceptions::PyKeyError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyIterator, PyList, PyTuple};
 
 use lerna::omegaconf::{Config, ErrorKind, ListMergeMode, NodeId, ObjectType};
+use lerna::config::ConfigValue;
 
 use super::copy::{deep_copy, reduce};
 use super::node::raw_item;
@@ -29,6 +30,33 @@ impl PyDictConfig {
     /// The tree that holds this node now, and its id there.
     pub(crate) fn at(&self, py: Python<'_>) -> PyResult<(Py<PyTree>, NodeId)> {
         locate(py, &self.tree, self.id)
+    }
+
+    pub(super) fn normalize(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<(String, Option<ConfigValue>)> {
+        let (tree, id) = self.at(py)?;
+        read(py, &tree, |cfg| Self::normalize_key(cfg, id, key))
+    }
+
+    pub(super) fn normalize_key(cfg: &Config, id: NodeId, key: &Bound<'_, PyAny>) -> PyResult<(String, Option<ConfigValue>)> {
+        let py = key.py();
+        let key = match cfg.key_type(id) {
+            Some(ty) => super::schema::helper(py)?.call_method1("normalize_key", (crate::config::config_value_to_py(py, ty)?, key))?,
+            None => key.clone(),
+        };
+        let (name, typed) = key_of(&key)?;
+        // Python aliases False/True with integer keys 0/1.
+        let alias = match typed {
+            Some(ConfigValue::Bool(b)) => Some(ConfigValue::Int(i64::from(b))),
+            Some(ConfigValue::Int(n @ (0 | 1))) => Some(ConfigValue::Bool(n == 1)),
+            _ => None,
+        };
+        if let Some(alias) = alias {
+            let other = alias.to_string();
+            if cfg.child(id, &other).and_then(|child| cfg.typed_key(child)) == Some(&alias) {
+                return Ok((other, Some(alias)));
+            }
+        }
+        Ok((name, typed))
     }
 
     fn get_item(&self, py: Python<'_>, name: &str) -> PyResult<Py<PyAny>> {
@@ -59,7 +87,7 @@ impl PyDictConfig {
     ) -> PyResult<()> {
         let (tree, id) = self.at(py)?;
         let value = to_input_with(value, allows_objects(py, &tree, id)?)?;
-        let (name, typed) = key_of(key)?;
+        let (name, typed) = self.normalize(py, key)?;
         let mut owner = tree.bind(py).try_borrow_mut()?;
         let cfg = &mut owner.cfg;
         match typed {
@@ -69,6 +97,11 @@ impl PyDictConfig {
     }
 
     /// The keys as Python objects, with the type they were given.
+    fn key_list(&self, py: Python<'_>) -> PyResult<Vec<Py<PyAny>>> {
+        let (tree, id) = self.at(py)?;
+        read(py, &tree, |cfg| Self::py_keys(py, cfg, id))
+    }
+
     fn py_keys(py: Python<'_>, cfg: &Config, id: NodeId) -> PyResult<Vec<Py<PyAny>>> {
         cfg.keys(id)
             .iter()
@@ -88,17 +121,32 @@ impl PyDictConfig {
 #[pymethods]
 impl PyDictConfig {
     #[new]
-    #[pyo3(signature = (content=Python::attach(|py| PyDict::new(py).into_any().unbind()), *, ref_type=None, element_type=None, is_optional=true, flags=None))]
+    #[pyo3(signature = (content=Python::attach(|py| PyDict::new(py).into_any().unbind()), *, ref_type=None, key_type=None, element_type=None, is_optional=true, flags=None))]
     fn new(
         py: Python<'_>,
         content: Py<PyAny>,
         ref_type: Option<&Bound<'_, PyAny>>,
+        key_type: Option<&Bound<'_, PyAny>>,
         element_type: Option<&Bound<'_, PyAny>>,
         is_optional: bool,
         flags: Option<HashMap<String, bool>>,
     ) -> PyResult<PyClassInitializer<Self>> {
-        let cfg = construct(py, content.bind(py), ref_type, element_type, is_optional, flags, false)?;
+        let content = match (key_type, content.bind(py).cast::<PyDict>()) {
+            (Some(ty), Ok(dict)) => {
+                let normalized = PyDict::new(py);
+                let helper = super::schema::helper(py)?;
+                for (key, value) in dict.iter() {
+                    normalized.set_item(helper.call_method1("normalize_key", (ty, key))?, value)?;
+                }
+                normalized.into_any().unbind()
+            }
+            _ => content,
+        };
+        let mut cfg = construct(py, content.bind(py), ref_type, element_type, is_optional, flags, false)?;
         let id = cfg.root();
+        if let Some(ty) = key_type {
+            cfg.set_key_type(id, ConfigValue::Object(super::opaque(ty)?));
+        }
         if !cfg.is_dict(id) {
             return Err(super::ValidationError::new_err(
                 "DictConfig content must be a dict",
@@ -109,7 +157,7 @@ impl PyDictConfig {
     }
 
     fn __getitem__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
-        self.get_item(py, &key_of(key)?.0)
+        self.get_item(py, &self.normalize(py, key)?.0)
     }
 
     fn __getattr__(&self, py: Python<'_>, name: &str) -> PyResult<Py<PyAny>> {
@@ -148,7 +196,7 @@ impl PyDictConfig {
 
     fn __delitem__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<()> {
         let (tree, id) = self.at(py)?;
-        let (name, _) = key_of(key)?;
+        let (name, _) = self.normalize(py, key)?;
         let mut owner = tree.bind(py).try_borrow_mut()?;
         let cfg = &mut owner.cfg;
         cfg.delete(id, &name).map_err(|err| super::error_at(py, cfg, id, &name, err))
@@ -157,7 +205,7 @@ impl PyDictConfig {
     /// A key is in the config if it has a value that is not missing.
     fn __contains__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<bool> {
         let (tree, id) = self.at(py)?;
-        let Ok((name, _)) = key_of(key) else {
+        let Ok((name, _)) = self.normalize(py, key) else {
             return Ok(false);
         };
         read(py, &tree, |cfg| {
@@ -174,13 +222,13 @@ impl PyDictConfig {
     }
 
     fn __iter__(&self, py: Python<'_>) -> PyResult<Py<PyIterator>> {
-        let keys = self.keys(py)?;
+        let keys = self.key_list(py)?;
         Ok(PyList::new(py, keys)?.try_iter()?.unbind())
     }
 
-    fn keys(&self, py: Python<'_>) -> PyResult<Vec<Py<PyAny>>> {
-        let (tree, id) = self.at(py)?;
-        read(py, &tree, |cfg| Self::py_keys(py, cfg, id))
+    fn keys(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let keys = self.key_list(py)?;
+        Ok(py.get_type::<PyDict>().call_method1("fromkeys", (keys,))?.call_method0("keys")?.unbind())
     }
 
     fn values(&self, py: Python<'_>) -> PyResult<Vec<Py<PyAny>>> {
@@ -197,7 +245,7 @@ impl PyDictConfig {
     }
 
     fn items(&self, py: Python<'_>) -> PyResult<Vec<(Py<PyAny>, Py<PyAny>)>> {
-        Ok(self.keys(py)?.into_iter().zip(self.values(py)?).collect())
+        Ok(self.key_list(py)?.into_iter().zip(self.values(py)?).collect())
     }
 
     /// The value at `key`, or `default` if the key is absent or its value is missing.
@@ -209,7 +257,7 @@ impl PyDictConfig {
         default: Option<Py<PyAny>>,
     ) -> PyResult<Py<PyAny>> {
         let (tree, id) = self.at(py)?;
-        let (name, _) = key_of(key)?;
+        let (name, _) = self.normalize(py, key)?;
         read(py, &tree, |cfg| match cfg.get(id, &name) {
             Ok(resolved) => resolved_to_py(py, &tree, cfg, id, resolved),
             Err(error)
@@ -263,21 +311,14 @@ impl PyDictConfig {
         default: &Bound<'_, PyTuple>,
     ) -> PyResult<Py<PyAny>> {
         let (tree, id) = self.at(py)?;
-        let (name, _) = key_of(key)?;
-        let (exists, closed) = read(py, &tree, |cfg| {
-            Ok((
-                cfg.child(id, &name).is_some(),
-                cfg.get_flag(id, "struct") == Some(true),
-            ))
-        })?;
-        if closed {
-            return Err(PyTypeError::new_err(
-                "DictConfig in struct mode does not support pop",
-            ));
+        if self._get_flag(py, "struct")? == Some(true) {
+            return Err(super::config_error(py, "ConfigTypeError", "DictConfig in struct mode does not support pop".into()));
         }
+        let (name, _) = self.normalize(py, key)?;
+        let exists = read(py, &tree, |cfg| Ok(cfg.child(id, &name).is_some()))?;
         let fallback = || match default.get_item(0) {
             Ok(default) => Ok(default.unbind()),
-            Err(_) => Err(PyKeyError::new_err(format!("Key not found: '{name}'"))),
+            Err(_) => Err(super::config_error(py, "ConfigKeyError", format!("Key not found: '{name}'"))),
         };
         if !exists {
             return fallback();
@@ -393,7 +434,7 @@ impl PyDictConfig {
     ) -> PyResult<Vec<(Py<PyAny>, Py<PyAny>)>> {
         let (tree, id) = self.at(py)?;
         let mut items = Vec::new();
-        for key in self.keys(py)? {
+        for key in self.key_list(py)? {
             if let Some(keys) = keys {
                 if !keys.contains(&key)? {
                     continue;
