@@ -68,7 +68,7 @@ def _validate(config: Any, overrides: dict[str, Any], *, check_marker: Any) -> N
 def _validate_value(value: Any, hint: Any, path: tuple[Any, ...], check_marker: Any) -> None:
     args = get_args(hint)
     optional = get_origin(hint) in (Union, UnionType) and type(None) in args
-    if optional:
+    if optional and len(args) == 2:
         hint = next(arg for arg in args if arg is not type(None))
         args = get_args(hint)
     if hint in (Any, object):
@@ -90,7 +90,15 @@ def _validate_value(value: Any, hint: Any, path: tuple[Any, ...], check_marker: 
         error.full_key = key
         raise error
 
-    if kind in (list, tuple):
+    if kind in (Union, UnionType):
+        actual = OmegaConf.get_type(value) if isinstance(value, DictConfig) else type(value)
+        candidates = [arg for arg in args if is_structured_config(arg)]
+        if actual is dict and len(candidates) == 1:
+            actual = candidates[0]
+        if actual not in args and not any(issubclass(actual, arg) for arg in candidates):
+            reject()
+        _validate_value(value, actual, path, check_marker)
+    elif kind in (list, tuple):
         if OmegaConf.is_sequence(value):
             if OmegaConf.is_tuple(value) != (kind is tuple):
                 reject()
@@ -148,10 +156,10 @@ def split_key(key: str) -> list[str]:
 
 
 def is_supported_union_annotation(type_: Any) -> bool:
-    """Whether an annotation is a union of bool, int, float, str, bytes and None only."""
+    """Whether the union contains only supported scalars and structured configs."""
     if get_origin(type_) not in (Union, UnionType):
         return False
-    return all(arg in (bool, int, float, str, bytes, type(None)) for arg in get_args(type_))
+    return all(arg in (bool, int, float, str, bytes, type(None)) or is_structured_config(arg) for arg in get_args(type_))
 
 
 def is_dict_annotation(type_: Any) -> bool:

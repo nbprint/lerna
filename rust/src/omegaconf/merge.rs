@@ -222,14 +222,20 @@ impl Config {
                 if self.is_interpolation(child) {
                     if let Ok(Resolved::Node(resolved)) = self.deref(child) {
                         if self.is_container(resolved) {
-                            let value = self.to_container(resolved, false, false)?;
-                            self.set(dest, key, &value)?;
+                            let value = self.to_input(resolved);
+                            self.set_input(dest, key, &value)?;
                             target = self.child(dest, key);
                         }
                     }
                 }
             }
             match target {
+                Some(child)
+                    if matches!(self.spec(child).ty, Type::Union(_))
+                        && Self::instance_of(src, src_child).is_some() =>
+                {
+                    self.set_node(dest, key, src, src_child)?;
+                }
                 Some(child) if self.is_container(child) => {
                     if src.is_container(src_child) {
                         self.merge_nodes(child, src, src_child, mode)?;

@@ -38,6 +38,7 @@ pub enum Type {
     Path,
     List(Box<TypeSpec>),
     Tuple(Vec<TypeSpec>),
+    Union(Vec<TypeSpec>),
     VariadicTuple(Box<TypeSpec>),
     Dict(Box<TypeSpec>),
     Enum(EnumRef),
@@ -54,9 +55,14 @@ impl fmt::Display for Type {
             Type::Str => write!(f, "str"),
             Type::Path => write!(f, "Path"),
             Type::List(element) => write!(f, "List[{}]", element.ty),
-            Type::Tuple(fields) => write!(
+            Type::Tuple(fields) | Type::Union(fields) => write!(
                 f,
-                "Tuple[{}]",
+                "{}[{}]",
+                if matches!(self, Type::Union(_)) {
+                    "Union"
+                } else {
+                    "Tuple"
+                },
                 fields
                     .iter()
                     .map(|s| s.ty.to_string())
@@ -224,6 +230,19 @@ pub(crate) fn convert(ty: &Type, value: &ConfigValue) -> Result<ConfigValue> {
     }
     let converted = match (ty, value) {
         (Type::Any, _) => Some(value.clone()),
+        (Type::Union(members), _)
+            if members.iter().any(|member| {
+                matches!(
+                    (&member.ty, value),
+                    (Type::Bool, ConfigValue::Bool(_))
+                        | (Type::Int, ConfigValue::Int(_) | ConfigValue::BigInt(_))
+                        | (Type::Float, ConfigValue::Float(_))
+                        | (Type::Str, ConfigValue::String(_))
+                )
+            }) =>
+        {
+            Some(value.clone())
+        }
         (Type::Bool, ConfigValue::Bool(_)) => Some(value.clone()),
         (Type::Bool, ConfigValue::Int(i)) => Some(ConfigValue::Bool(*i != 0)),
         (Type::Bool, ConfigValue::String(text)) => match parse_int(text) {
@@ -507,6 +526,33 @@ impl Config {
                 let element = match &spec.ty {
                     Type::Any => TypeSpec::any(),
                     Type::Dict(element) => (**element).clone(),
+                    Type::Union(members) => {
+                        let mut candidates = members.iter().filter_map(|member| match member.ty {
+                            Type::Struct(reference) => Some(reference),
+                            _ => None,
+                        });
+                        let reference = match self.object_type(id) {
+                            Some(ObjectType::Struct(active)) => active,
+                            _ => {
+                                let first = candidates.next().ok_or_else(|| mismatch(input))?;
+                                if candidates.next().is_some() {
+                                    return Err(err(
+                                        ErrorKind::Validation,
+                                        format!("Ambiguous assignment to {}", spec.ty),
+                                    ));
+                                }
+                                first
+                            }
+                        };
+                        self.assign_input(id, &reference.materialize()?)?;
+                        let patch = Self::from_input(&TypeSpec::any(), input)?;
+                        return self.merge_nodes(
+                            id,
+                            &patch,
+                            patch.root(),
+                            super::merge::ListMergeMode::Replace,
+                        );
+                    }
                     Type::Struct(reference) => {
                         return Err(err(
                             ErrorKind::Validation,
@@ -537,6 +583,9 @@ impl Config {
                 match &spec.ty {
                     Type::Any => {}
                     Type::Struct(expected) if reference.is_subclass_of(*expected) => {}
+                    Type::Union(members) if members.iter().any(|member| matches!(
+                        member.ty, Type::Struct(expected) if reference.is_subclass_of(expected)
+                    )) => {}
                     Type::Struct(expected) => {
                         return Err(err(
                             ErrorKind::Validation,
@@ -928,6 +977,15 @@ impl Config {
             self.attach(id, key, child);
             return Ok(());
         };
+        if matches!(self.spec(target).ty, Type::Union(_)) {
+            // A mapping selects the active member. Build a fresh node so a
+            // failed assignment cannot change the original member or its views.
+            let child = self.alloc(self.spec(target).clone());
+            self.set_object_type(child, self.object_type(target));
+            self.assign_input(child, input)?;
+            self.attach(id, key, child);
+            return Ok(());
+        }
         let typed = self.node(target).spec.ty != Type::Any;
         let scalar_to_scalar = !matches!(
             self.node(target).content,
@@ -950,6 +1008,11 @@ impl Config {
             self.attach(id, key, child);
             return Ok(());
         };
+        if matches!(self.spec(target).ty, Type::Union(_)) {
+            let child = self.wrap(&self.spec(target).clone(), value)?;
+            self.attach(id, key, child);
+            return Ok(());
+        }
         let typed = self.node(target).spec.ty != Type::Any;
         let scalar_to_scalar = !matches!(
             self.node(target).content,
