@@ -45,6 +45,7 @@ pub struct StructDef {
 pub enum ObjectType {
     Struct(StructRef),
     Enum(EnumRef),
+    Tuple,
 }
 
 /// A value to put in a config that may hold struct instances and enum members,
@@ -57,6 +58,7 @@ pub enum Input {
     /// An enum member, by name.
     Enum(EnumRef, String),
     List(Vec<Input>),
+    Tuple(Vec<Input>),
     /// A dict. A key is a string, a boolean, an integer or a float.
     Dict(Vec<(ConfigValue, Input)>),
     /// An instance of a struct and the values of its fields.
@@ -76,7 +78,9 @@ impl Input {
             Input::Value(value) => value.clone(),
             Input::Config(cfg) => cfg.to_input(cfg.root()).to_value(),
             Input::Enum(_, name) => ConfigValue::String(name.clone()),
-            Input::List(items) => ConfigValue::List(items.iter().map(Input::to_value).collect()),
+            Input::List(items) | Input::Tuple(items) => {
+                ConfigValue::List(items.iter().map(Input::to_value).collect())
+            }
             Input::Dict(items) => {
                 let mut dict = ConfigDict::new();
                 for (key, item) in items {

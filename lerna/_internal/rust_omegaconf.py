@@ -45,8 +45,80 @@ UnsupportedValueType = ValidationError
 # Every node of a config is one of these.
 Node = (DictConfig, ListConfig, ValueNode)
 
-# OmegaConf 2.4 validation of instantiate overrides is not implemented.
-_schema_validation = _validate = None
+# Rust can inspect absent schemas without constructing a validation config.
+_schema_validation = None
+
+
+def _validate(config: Any, overrides: dict[str, Any], *, check_marker: Any) -> None:
+    """Check supplied fields against annotations, without reading defaults or resolving nodes."""
+    cls = config._metadata.object_type or config._metadata.ref_type
+    fields = dict(_rust._field_types(cls)) if is_structured_config(cls) else {}
+    for key, value in overrides.items():
+        field = None if config._is_none() or config._is_missing() else config._get_node(key, validate_access=False)
+        hint = fields.get(key, Any)
+        if hint is Any and field is not None:
+            hint = field._metadata.ref_type
+            if hint is Any and isinstance(value, (dict, DictConfig)) and is_structured_config(field._metadata.object_type):
+                hint = field._metadata.object_type
+        _validate_value(value, hint, (key,), check_marker)
+
+
+def _validate_value(value: Any, hint: Any, path: tuple[Any, ...], check_marker: Any) -> None:
+    args = get_args(hint)
+    optional = get_origin(hint) in (Union, UnionType) and type(None) in args
+    if optional:
+        hint = next(arg for arg in args if arg is not type(None))
+        args = get_args(hint)
+    if hint in (Any, object):
+        return
+    if isinstance(value, Node):
+        if value._is_interpolation() or value._is_missing():
+            return
+        value = _get_value(value)
+    elif isinstance(value, str):
+        check_marker(value, path)
+
+    if optional and value is None:
+        return
+    kind = get_origin(hint) or hint
+
+    def reject() -> None:
+        key = ".".join(map(str, path))
+        error = ValidationError(f"Expected {hint}, got {type(value).__name__}\n    full_key: {key}")
+        error.full_key = key
+        raise error
+
+    if kind in (list, tuple):
+        if isinstance(value, ListConfig):
+            if value._is_tuple() != (kind is tuple):
+                reject()
+        elif not isinstance(value, kind):
+            reject()
+        fixed = kind is tuple and args and args[-1] is not Ellipsis
+        if fixed and len(value) != len(args):
+            reject()
+        for index in range(len(value)):
+            element = args[index if fixed else 0] if args else Any
+            item = value._get_child(index) if isinstance(value, ListConfig) else value[index]
+            _validate_value(item, element, (*path, index), check_marker)
+    elif kind is dict or is_structured_config(kind):
+        if kind is not dict and isinstance(value, kind):
+            for name, annotation in _rust._field_types(kind):
+                _validate_value(getattr(value, name), annotation, (*path, name), check_marker)
+            return
+        if not isinstance(value, (dict, DictConfig)):
+            reject()
+        fields = dict(_rust._field_types(kind)) if kind is not dict else {}
+        for name in value:
+            if kind is not dict and name not in fields:
+                raise ConfigKeyError(f"Key '{name}' not in '{kind.__name__}'\n    full_key: {'.'.join(map(str, (*path, name)))}")
+            if args:
+                _validate_value(name, args[0], (*path, name), check_marker)
+            item = value._get_child(name) if isinstance(value, DictConfig) else value[name]
+            annotation = args[1] if args else fields.get(name, Any)
+            _validate_value(item, annotation, (*path, name), check_marker)
+    elif not isinstance(value, kind) or (kind is int and isinstance(value, bool)):
+        reject()
 
 
 class _impl:

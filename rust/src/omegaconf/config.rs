@@ -452,7 +452,7 @@ impl Config {
                 };
                 (Content::Value(value), Some(ObjectType::Enum(*reference)))
             }
-            Input::List(items) => {
+            Input::List(items) | Input::Tuple(items) => {
                 let element = match &spec.ty {
                     Type::Any => TypeSpec::any(),
                     Type::List(element) => (**element).clone(),
@@ -462,7 +462,10 @@ impl Config {
                 for item in items {
                     list.push(self.wrap_input(&element, item)?);
                 }
-                (Content::List(list), None)
+                (
+                    Content::List(list),
+                    matches!(input, Input::Tuple(_)).then_some(ObjectType::Tuple),
+                )
             }
             Input::Dict(items) => {
                 let element = match &spec.ty {
@@ -593,8 +596,13 @@ impl Config {
                     })
                     .collect(),
             ),
-            (Content::List(items), _) => {
-                Input::List(items.iter().map(|child| self.to_input(*child)).collect())
+            (Content::List(items), object) => {
+                let items = items.iter().map(|child| self.to_input(*child)).collect();
+                if object == Some(ObjectType::Tuple) {
+                    Input::Tuple(items)
+                } else {
+                    Input::List(items)
+                }
             }
             (Content::Value(ConfigValue::String(name)), Some(ObjectType::Enum(reference))) => {
                 Input::Enum(reference, name.clone())

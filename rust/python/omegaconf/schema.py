@@ -66,7 +66,9 @@ def hint(tp):
         inner = hint(rest[0])
         return inner if len(rest) == len(args) or inner == ("any",) else ("optional", inner)
     if origin in (list, tuple) or tp in (list, tuple):
-        # OmegaConf 2.3 uses the first tuple argument as the ListConfig element type.
+        if origin is tuple and len(set(args) - {Ellipsis}) > 1:
+            # Fixed tuples have per-position annotations, not one element type.
+            return ("list", ("any",))
         return ("list", hint(args[0]) if args else ("any",))
     if origin is dict or tp is dict:
         return ("dict", hint(args[1]) if args else ("any",))

@@ -532,22 +532,27 @@ def _instantiate_impl(
 
 
 def _validate_override_types(config: DictConfig, overrides: ConfigOverlay) -> None:
-    if _validate is None or _schema_validation is None or not overrides:
+    if _validate is None or not overrides:
         return
     reserved_keys = {key.value for key in _Keys}
-    if config._is_none() or config._is_missing():
+    absent = config._is_none() or config._is_missing()
+    if absent:
         cls = config._metadata.ref_type
         if not is_structured_config(cls):
             return
-        token = _schema_validation.set(True)
-        try:
-            config = OmegaConf.structured(cls, flags={"allow_objects": config._get_flag("allow_objects") is True})
-        finally:
-            _schema_validation.reset(token)
+        if _schema_validation is not None:
+            token = _schema_validation.set(True)
+            try:
+                config = OmegaConf.structured(cls, flags={"allow_objects": config._get_flag("allow_objects") is True})
+            finally:
+                _schema_validation.reset(token)
     supplied = {}
     for key in overrides:
         value = _get_override_child(overrides, key)
         if key in reserved_keys:
+            continue
+        if absent and _schema_validation is None:
+            supplied[key] = value
             continue
         schema = config._get_node(key, validate_access=False)
         if schema is None:
@@ -556,6 +561,10 @@ def _validate_override_types(config: DictConfig, overrides: ConfigOverlay) -> No
             continue
         supplied[key] = value
     if not supplied:
+        return
+    if _schema_validation is None:
+        # Rust checks annotations directly without constructing a validation config.
+        _validate(config, supplied, check_marker=_validate_callsite_override)
         return
     probe = OmegaConf.masked_copy(config, list(supplied))  # ty: ignore[invalid-argument-type]
     probe._set_flag("allow_objects", True)

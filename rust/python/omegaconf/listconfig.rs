@@ -80,6 +80,11 @@ impl PyListConfig {
         Ok(PyClassInitializer::from(PyContainer {}).add_subclass(Self { tree, id }))
     }
 
+    fn _is_tuple(&self, py: Python<'_>) -> PyResult<bool> {
+        let (tree, id) = self.at(py)?;
+        read(py, &tree, |cfg| Ok(cfg.object_type(id) == Some(lerna::omegaconf::ObjectType::Tuple)))
+    }
+
     fn __getitem__(&self, py: Python<'_>, index: isize) -> PyResult<Py<PyAny>> {
         let (tree, id) = self.at(py)?;
         let position = self.position(py, index)?;
