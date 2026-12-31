@@ -348,6 +348,15 @@ def test_unresolvable_interpolated_mapping_is_replaced_without_factories() -> No
 
 
 @requires_validation
+def test_nested_override_reports_path_without_resolving_siblings() -> None:
+    cfg = OmegaConf.structured(Config)
+    cfg.count = "${unregistered:}"
+    with raises(ValidationError, match=r"child\.count"):
+        call(cfg, child={"count": "2"})
+    assert OmegaConf.is_interpolation(cfg, "count")
+
+
+@requires_validation
 def test_runtime_object_must_match_structured_field() -> None:
     with raises(ValidationError):
         call(Config, child=object())

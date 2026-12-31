@@ -260,7 +260,11 @@ pub(crate) fn to_input_with(obj: &Bound<'_, PyAny>, objects: bool) -> PyResult<I
         for item in obj.try_iter()? {
             items.push(to_input_with(&item?, objects)?);
         }
-        return Ok(Input::List(items));
+        return Ok(if obj.is_instance_of::<PyTuple>() {
+            Input::Tuple(items)
+        } else {
+            Input::List(items)
+        });
     }
     if let Ok((tree, id)) = super::node_of(obj) {
         return read(py, &tree, |cfg| {

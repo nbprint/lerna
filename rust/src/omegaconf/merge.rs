@@ -373,6 +373,7 @@ impl Config {
             let container = matches!(
                 value,
                 Input::List(_)
+                    | Input::Tuple(_)
                     | Input::Config(_)
                     | Input::Dict(_)
                     | Input::Struct(..)

@@ -607,6 +607,7 @@ fn add_all(m: &Bound<PyModule>) -> PyResult<()> {
 /// top level of the extension module.
 pub fn register(m: &Bound<PyModule>) -> PyResult<()> {
     let submodule = PyModule::new(m.py(), "omegaconf")?;
+    submodule.add("_field_types", schema::helper(m.py())?.getattr("_field_types")?)?;
     let py = m.py();
     let base = py.get_type::<OmegaConfBaseException>();
     base.setattr("full_key", py.None())?;
