@@ -108,6 +108,10 @@ jobs:
         run: make develop-py test-py
         if: matrix.target == 'parity'
 
+      - name: Test upstream OmegaConf compatibility
+        run: make test-omegaconf
+        if: matrix.target == 'parity'
+
       - name: Build and test Pyodide wheel
         run: make test-pyodide
         if: matrix.target == 'pyodide'
