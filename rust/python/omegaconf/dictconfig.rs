@@ -47,7 +47,7 @@ impl PyDictConfig {
                 }
                 super::error_at(py, cfg, id, name, err)
             })?;
-            resolved_to_py(py, &tree, cfg, resolved)
+            resolved_to_py(py, &tree, cfg, id, resolved)
         })
     }
 
@@ -190,7 +190,7 @@ impl PyDictConfig {
                 .iter()
                 .map(|name| {
                     let resolved = cfg.get(id, name).map_err(to_py_err)?;
-                    resolved_to_py(py, &tree, cfg, resolved)
+                    resolved_to_py(py, &tree, cfg, id, resolved)
                 })
                 .collect()
         })
@@ -211,7 +211,7 @@ impl PyDictConfig {
         let (tree, id) = self.at(py)?;
         let (name, _) = key_of(key)?;
         read(py, &tree, |cfg| match cfg.get(id, &name) {
-            Ok(resolved) => resolved_to_py(py, &tree, cfg, resolved),
+            Ok(resolved) => resolved_to_py(py, &tree, cfg, id, resolved),
             Err(error)
                 if matches!(
                     error.kind,

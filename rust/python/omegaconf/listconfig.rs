@@ -50,7 +50,7 @@ impl PyListConfig {
                 .iter()
                 .map(|index| {
                     let resolved = cfg.get(id, index).map_err(to_py_err)?;
-                    resolved_to_py(py, &tree, cfg, resolved)
+                    resolved_to_py(py, &tree, cfg, id, resolved)
                 })
                 .collect()
         })
@@ -85,7 +85,7 @@ impl PyListConfig {
         let position = self.position(py, index)?;
         read(py, &tree, |cfg| {
             let resolved = cfg.get(id, &position).map_err(to_py_err)?;
-            resolved_to_py(py, &tree, cfg, resolved)
+            resolved_to_py(py, &tree, cfg, id, resolved)
         })
     }
 

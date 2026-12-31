@@ -13,7 +13,6 @@ from lerna._internal import rust_omegaconf as api
 from lerna.lerna import omegaconf as rust
 
 BASELINE = Path(__file__).with_name("xfails.txt")
-CRASHES = set(BASELINE.with_name("crashes.txt").read_text().splitlines())
 # These 2.3 tests require mutable lists or ignore the declared tuple length.
 LEGACY_TUPLES = {
     "tests/structured_conf/test_structured_config.py::TestConfigs::test_list_examples[dataclasses-TupleExamples]",
@@ -59,8 +58,6 @@ def missing_method(name):
 
 
 def pytest_collection_modifyitems(config, items):
-    if config.option.runxfail:
-        raise pytest.UsageError("--runxfail would execute cases that crash the interpreter")
     replacements[id(omegaconf._utils._ensure_container)] = ensure_container
     replacements[id(omegaconf._utils._get_value)] = api._get_value
     for module in (oc, oc.errors):
@@ -80,13 +77,11 @@ def pytest_collection_modifyitems(config, items):
                     data = PythonOmegaConf.to_container(value, resolve=False)
                     setattr(module, attr, rust.OmegaConf.create(data, flags={"allow_objects": True}))
     known = set(BASELINE.read_text(encoding="utf-8").splitlines()) - {""}
-    stale = (known | CRASHES | LEGACY_TUPLES) - {item.nodeid for item in items}
+    stale = (known | LEGACY_TUPLES) - {item.nodeid for item in items}
     if stale and config.args == ["tests"]:
         raise pytest.UsageError(f"Unknown upstream cases: {sorted(stale)[:5]}")
     for item in items:
-        if item.nodeid in CRASHES:
-            item.add_marker(pytest.mark.xfail(run=False, reason="Native crash or parent cycle"))
-        elif item.nodeid in LEGACY_TUPLES:
+        if item.nodeid in LEGACY_TUPLES:
             item.add_marker(pytest.mark.xfail(strict=True, reason="OmegaConf 2.4 preserves tuples"))
         elif item.nodeid in known:
             item.add_marker(pytest.mark.xfail(strict=True, reason="Rust OmegaConf compatibility"))

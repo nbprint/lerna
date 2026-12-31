@@ -272,15 +272,11 @@ impl Config {
             ));
         };
         if let Resolved::Node(target) = found {
-            let mut ancestor = parent;
-            while let Some(node) = ancestor {
-                if node == target {
-                    return Err(err(
-                        ErrorKind::InterpolationResolution,
-                        "Interpolation to parent node detected",
-                    ));
-                }
-                ancestor = self.parent(node);
+            if parent.is_some_and(|id| self.ancestors(id).any(|node| node == target)) {
+                return Err(err(
+                    ErrorKind::InterpolationResolution,
+                    "Interpolation to parent node detected",
+                ));
             }
         }
         Ok(found)

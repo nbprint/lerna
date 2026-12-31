@@ -816,9 +816,16 @@ impl Config {
 
     /// The path of a node from the root, such as `a.b[0].c`.
     pub fn full_key(&self, id: NodeId) -> String {
+        self.checked_full_key(id).unwrap_or_default()
+    }
+
+    /// An explicitly set parent can point back to a descendant.
+    pub fn checked_full_key(&self, id: NodeId) -> Option<String> {
         let mut segments = Vec::new();
         let mut current = id;
+        let mut remaining = self.nodes.len();
         while let Some(parent) = self.node(current).parent {
+            remaining = remaining.checked_sub(1)?;
             let is_index = matches!(self.node(parent).content, Content::List(_));
             match self.key_of(current) {
                 Some(ConfigValue::String(key)) => segments.push((key, is_index)),
@@ -838,23 +845,25 @@ impl Config {
                 out.push_str(segment);
             }
         }
-        out
+        Some(out)
     }
 
     /// The value of a flag on this node or, when unset, on its closest ancestor. The
     /// search stops at a flags root.
     pub fn get_flag(&self, id: NodeId, name: &str) -> Option<bool> {
-        let mut current = Some(id);
-        while let Some(node) = current {
+        for node in self.ancestors(id) {
             if let Some(value) = self.node(node).flags.get(name) {
                 return Some(value);
             }
             if self.node(node).flags_root {
                 return None;
             }
-            current = self.node(node).parent;
         }
         None
+    }
+
+    pub(crate) fn ancestors(&self, id: NodeId) -> impl Iterator<Item = NodeId> + '_ {
+        std::iter::successors(Some(id), |node| self.parent(*node)).take(self.nodes.len())
     }
 
     /// Whether the node ignores the flags of its ancestors.

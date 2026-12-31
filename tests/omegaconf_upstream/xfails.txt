@@ -13,13 +13,9 @@ tests/interpolation/built_in_resolvers/test_oc_create.py::test_create[list:inter
 tests/interpolation/built_in_resolvers/test_oc_create.py::test_create[list]
 tests/interpolation/built_in_resolvers/test_oc_create.py::test_create_error
 tests/interpolation/built_in_resolvers/test_oc_create.py::test_merge_into_created_node
-tests/interpolation/built_in_resolvers/test_oc_create.py::test_resolver_output_dict_to_dictconfig[cfg0-expected0]
-tests/interpolation/built_in_resolvers/test_oc_create.py::test_resolver_output_dict_to_dictconfig[cfg1-expected1]
 tests/interpolation/built_in_resolvers/test_oc_create.py::test_resolver_output_dict_to_dictconfig[cfg2-expected2]
 tests/interpolation/built_in_resolvers/test_oc_create.py::test_resolver_output_dict_to_dictconfig[cfg3-expected3]
 tests/interpolation/built_in_resolvers/test_oc_create.py::test_resolver_output_dict_to_dictconfig[cfg4-expected4]
-tests/interpolation/built_in_resolvers/test_oc_create.py::test_resolver_output_list_to_listconfig[cfg0-expected0]
-tests/interpolation/built_in_resolvers/test_oc_create.py::test_resolver_output_list_to_listconfig[cfg1-expected1]
 tests/interpolation/built_in_resolvers/test_oc_create.py::test_resolver_output_list_to_listconfig[cfg2-expected2]
 tests/interpolation/built_in_resolvers/test_oc_create.py::test_resolver_output_list_to_listconfig[cfg3-expected3]
 tests/interpolation/built_in_resolvers/test_oc_create.py::test_resolver_output_list_to_listconfig[cfg4-expected4]
@@ -38,8 +34,6 @@ tests/interpolation/built_in_resolvers/test_oc_deprecated.py::test_deprecated[va
 tests/interpolation/built_in_resolvers/test_oc_deprecated.py::test_deprecated_target_not_found[invalid_key_type]
 tests/interpolation/built_in_resolvers/test_oc_deprecated.py::test_deprecated_target_not_found[invalid_message_type]
 tests/interpolation/built_in_resolvers/test_oc_deprecated.py::test_deprecated_target_not_found[target_not_found]
-tests/interpolation/built_in_resolvers/test_oc_dict.py::test_dict_keys[dictconfig]
-tests/interpolation/built_in_resolvers/test_oc_dict.py::test_dict_keys[dictconfig_chained_interpolation]
 tests/interpolation/built_in_resolvers/test_oc_dict.py::test_dict_values[dictconfig]
 tests/interpolation/built_in_resolvers/test_oc_dict.py::test_dict_values[dictconfig_chained_interpolation]
 tests/interpolation/built_in_resolvers/test_oc_dict.py::test_dict_values[dictconfig_deep]
