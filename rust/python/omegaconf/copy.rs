@@ -54,7 +54,8 @@ fn state(py: Python<'_>, cfg: &Config, id: NodeId) -> PyResult<Py<PyAny>> {
         for (child, _) in children {
             items.append(state(py, cfg, child)?)?;
         }
-        return Ok(("l", items, flags).into_pyobject(py)?.into_any().unbind());
+        let kind = if cfg.is_tuple(id) { "t" } else { "l" };
+        return Ok((kind, items, flags).into_pyobject(py)?.into_any().unbind());
     }
     let items = PyList::empty(py);
     for (child, name) in children {
@@ -82,12 +83,12 @@ fn kind(state: &Bound<'_, PyAny>) -> PyResult<String> {
 fn input_of(state: &Bound<'_, PyAny>) -> PyResult<Input> {
     match kind(state)?.as_str() {
         "v" => to_input(&state.get_item(1)?),
-        "l" => {
+        sequence @ ("l" | "t") => {
             let mut items = Vec::new();
             for item in state.get_item(1)?.try_iter()? {
                 items.push(input_of(&item?)?);
             }
-            Ok(Input::List(items))
+            Ok(if sequence == "t" { Input::Tuple(items) } else { Input::List(items) })
         }
         "d" => {
             let class = state.get_item(3)?;
@@ -123,7 +124,7 @@ fn restore_flags(cfg: &mut Config, id: NodeId, state: &Bound<'_, PyAny>) -> PyRe
     }
     for (index, item) in state.get_item(1)?.try_iter()?.enumerate() {
         let item = item?;
-        let (name, child_state) = if kind == "l" {
+        let (name, child_state) = if kind == "l" || kind == "t" {
             (index.to_string(), item)
         } else {
             (key_of(&item.get_item(0)?)?.0, item.get_item(1)?)

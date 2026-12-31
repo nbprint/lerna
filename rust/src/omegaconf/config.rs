@@ -37,6 +37,8 @@ pub enum Type {
     Str,
     Path,
     List(Box<TypeSpec>),
+    Tuple(Vec<TypeSpec>),
+    VariadicTuple(Box<TypeSpec>),
     Dict(Box<TypeSpec>),
     Enum(EnumRef),
     Struct(StructRef),
@@ -52,6 +54,16 @@ impl fmt::Display for Type {
             Type::Str => write!(f, "str"),
             Type::Path => write!(f, "Path"),
             Type::List(element) => write!(f, "List[{}]", element.ty),
+            Type::Tuple(fields) => write!(
+                f,
+                "Tuple[{}]",
+                fields
+                    .iter()
+                    .map(|s| s.ty.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            Type::VariadicTuple(element) => write!(f, "Tuple[{}, ...]", element.ty),
             Type::Dict(element) => write!(f, "Dict[str, {}]", element.ty),
             Type::Enum(reference) => write!(f, "{}", reference.name()),
             Type::Struct(reference) => write!(f, "{}", reference.name()),
@@ -331,6 +343,12 @@ impl Config {
             content
         } else {
             let element = match (&spec.ty, value) {
+                (Type::Tuple(_) | Type::VariadicTuple(_), ConfigValue::List(items)) => {
+                    return self.assign_input(
+                        id,
+                        &Input::Tuple(items.iter().cloned().map(Input::Value).collect()),
+                    );
+                }
                 (Type::Any, ConfigValue::Dict(_) | ConfigValue::List(_)) => TypeSpec::any(),
                 (Type::Dict(element), ConfigValue::Dict(_))
                 | (Type::List(element), ConfigValue::List(_)) => (**element).clone(),
@@ -344,7 +362,14 @@ impl Config {
                         ),
                     ));
                 }
-                (Type::Dict(_) | Type::List(_) | Type::Struct(_), _)
+                (
+                    Type::Dict(_)
+                    | Type::List(_)
+                    | Type::Tuple(_)
+                    | Type::VariadicTuple(_)
+                    | Type::Struct(_),
+                    _,
+                )
                 | (_, ConfigValue::Dict(_) | ConfigValue::List(_)) => {
                     return Err(err(
                         ErrorKind::Validation,
@@ -453,19 +478,30 @@ impl Config {
                 (Content::Value(value), Some(ObjectType::Enum(*reference)))
             }
             Input::List(items) | Input::Tuple(items) => {
-                let element = match &spec.ty {
-                    Type::Any => TypeSpec::any(),
-                    Type::List(element) => (**element).clone(),
+                let tuple = match &spec.ty {
+                    Type::Any => matches!(input, Input::Tuple(_)),
+                    Type::List(_) => false,
+                    Type::Tuple(fields) if fields.len() == items.len() => true,
+                    Type::VariadicTuple(_) => true,
                     _ => return Err(mismatch(input)),
                 };
                 let mut list = Vec::with_capacity(items.len());
-                for item in items {
-                    list.push(self.wrap_input(&element, item)?);
+                for (index, item) in items.iter().enumerate() {
+                    let element = match &spec.ty {
+                        Type::Tuple(fields) => &fields[index],
+                        Type::List(element) | Type::VariadicTuple(element) => element.as_ref(),
+                        _ => &TypeSpec::any(),
+                    };
+                    let child = self.wrap_input(element, item)?;
+                    if tuple && self.is_missing(child) {
+                        return Err(err(
+                            ErrorKind::Validation,
+                            "TupleConfig elements cannot be missing",
+                        ));
+                    }
+                    list.push(child);
                 }
-                (
-                    Content::List(list),
-                    matches!(input, Input::Tuple(_)).then_some(ObjectType::Tuple),
-                )
+                (Content::List(list), tuple.then_some(ObjectType::Tuple))
             }
             Input::Dict(items) => {
                 let element = match &spec.ty {
@@ -659,7 +695,16 @@ impl Config {
 
     pub fn is_list(&self, id: NodeId) -> bool {
         let node = self.node(id);
-        matches!(node.content, Content::List(_)) || matches!(node.spec.ty, Type::List(_))
+        matches!(node.content, Content::List(_))
+            || matches!(
+                node.spec.ty,
+                Type::List(_) | Type::Tuple(_) | Type::VariadicTuple(_)
+            )
+    }
+
+    pub fn is_tuple(&self, id: NodeId) -> bool {
+        self.object_type(id) == Some(ObjectType::Tuple)
+            || matches!(self.spec(id).ty, Type::Tuple(_) | Type::VariadicTuple(_))
     }
 
     pub fn is_none(&self, id: NodeId) -> bool {
@@ -681,7 +726,9 @@ impl Config {
     /// The type that the items of a container must have.
     pub(crate) fn element_spec(&self, id: NodeId) -> TypeSpec {
         match &self.node(id).spec.ty {
-            Type::Dict(element) | Type::List(element) => (**element).clone(),
+            Type::Dict(element) | Type::List(element) | Type::VariadicTuple(element) => {
+                (**element).clone()
+            }
             _ => TypeSpec::any(),
         }
     }
@@ -857,6 +904,13 @@ impl Config {
         self.nodes[child.0].parent = Some(parent);
     }
 
+    fn check_item_mutation(&self, id: NodeId) -> Result<()> {
+        if self.is_tuple(id) {
+            return Err(err(ErrorKind::ConfigType, "TupleConfig is immutable"));
+        }
+        self.check_writable(id)
+    }
+
     /// Assign a value to a dict key or a list index.
     ///
     /// A typed item keeps its type and validates the value. An untyped item is
@@ -867,7 +921,7 @@ impl Config {
         if let Input::Value(value) = input {
             return self.set(id, key, value);
         }
-        self.check_writable(id)?;
+        self.check_item_mutation(id)?;
         let Some(target) = self.child(id, key) else {
             self.check_new_key(id, key)?;
             let child = self.wrap_input(&self.element_spec(id), input)?;
@@ -889,7 +943,7 @@ impl Config {
     }
 
     pub fn set(&mut self, id: NodeId, key: &str, value: &ConfigValue) -> Result<()> {
-        self.check_writable(id)?;
+        self.check_item_mutation(id)?;
         let Some(target) = self.child(id, key) else {
             self.check_new_key(id, key)?;
             let child = self.wrap(&self.element_spec(id), value)?;
@@ -938,7 +992,7 @@ impl Config {
 
     /// Insert a value in a list before `index`, or at the end if `index` is past it.
     pub fn insert(&mut self, id: NodeId, index: usize, value: &ConfigValue) -> Result<()> {
-        self.check_writable(id)?;
+        self.check_item_mutation(id)?;
         if !matches!(self.node(id).content, Content::List(_)) {
             return Err(err(
                 ErrorKind::ConfigType,
@@ -958,7 +1012,7 @@ impl Config {
         if let Input::Value(value) = input {
             return self.insert(id, index, value);
         }
-        self.check_writable(id)?;
+        self.check_item_mutation(id)?;
         if !matches!(self.node(id).content, Content::List(_)) {
             return Err(err(
                 ErrorKind::ConfigType,
@@ -979,7 +1033,7 @@ impl Config {
 
     /// Remove a dict key or a list index.
     pub fn delete(&mut self, id: NodeId, key: &str) -> Result<()> {
-        self.check_writable(id)?;
+        self.check_item_mutation(id)?;
         let struct_mode = self.get_flag(id, "struct") == Some(true);
         let node_struct = self.node_flag(id, "struct");
         let object = self.node(id).object;

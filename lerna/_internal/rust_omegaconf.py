@@ -7,7 +7,7 @@ the package is not installed.
 """
 
 import re
-from collections.abc import MutableMapping, MutableSequence
+from collections.abc import MutableMapping, MutableSequence, Sequence
 from types import UnionType
 from typing import Any, ClassVar, Union, get_args, get_origin
 
@@ -17,6 +17,7 @@ MISSING = _rust.MISSING
 Container = _rust.Container
 DictConfig = _rust.DictConfig
 ListConfig = _rust.ListConfig
+TupleConfig = _rust.TupleConfig
 OmegaConf = _rust.OmegaConf
 SCMode = _rust.SCMode
 ValueNode = _rust.ValueNode
@@ -28,6 +29,7 @@ is_structured_config = _rust.is_structured_config
 # Match the container protocols of the Python implementation.
 MutableMapping.register(DictConfig)
 MutableSequence.register(ListConfig)
+Sequence.register(TupleConfig)
 
 OmegaConfBaseException = _rust.OmegaConfBaseException
 MissingMandatoryValue = _rust.MissingMandatoryValue
@@ -43,7 +45,7 @@ ConfigAttributeError = _rust.ConfigAttributeError
 UnsupportedValueType = ValidationError
 
 # Every node of a config is one of these.
-Node = (DictConfig, ListConfig, ValueNode)
+Node = (DictConfig, ListConfig, TupleConfig, ValueNode)
 
 # Rust can inspect absent schemas without constructing a validation config.
 _schema_validation = None
@@ -89,8 +91,8 @@ def _validate_value(value: Any, hint: Any, path: tuple[Any, ...], check_marker: 
         raise error
 
     if kind in (list, tuple):
-        if isinstance(value, ListConfig):
-            if value._is_tuple() != (kind is tuple):
+        if OmegaConf.is_sequence(value):
+            if OmegaConf.is_tuple(value) != (kind is tuple):
                 reject()
         elif not isinstance(value, kind):
             reject()
@@ -99,7 +101,7 @@ def _validate_value(value: Any, hint: Any, path: tuple[Any, ...], check_marker: 
             reject()
         for index in range(len(value)):
             element = args[index if fixed else 0] if args else Any
-            item = value._get_child(index) if isinstance(value, ListConfig) else value[index]
+            item = value._get_child(index) if OmegaConf.is_sequence(value) else value[index]
             _validate_value(item, element, (*path, index), check_marker)
     elif kind is dict or is_structured_config(kind):
         if kind is not dict and isinstance(value, kind):

@@ -11,10 +11,12 @@ mod copy;
 mod node;
 mod omegaconf;
 mod schema;
+mod tupleconfig;
 
 pub use context::PyFlagOverride;
 pub use dictconfig::PyDictConfig;
 pub use listconfig::PyListConfig;
+pub use tupleconfig::PyTupleConfig;
 pub use omegaconf::{PyConfigValue, PyOmegaConf};
 
 use std::cell::RefCell;
@@ -240,6 +242,8 @@ pub(crate) fn view_of(obj: &Bound<'_, PyAny>) -> PyResult<(Py<PyTree>, NodeId)> 
         dict.get().at(py)
     } else if let Ok(list) = obj.cast::<PyListConfig>() {
         list.get().at(py)
+    } else if let Ok(tuple) = obj.cast::<PyTupleConfig>() {
+        tuple.get().at(py)
     } else {
         Err(PyTypeError::new_err(format!(
             "Expected a DictConfig or a ListConfig, got {}",
@@ -321,6 +325,8 @@ pub(crate) fn node_view(
     let tree = tree.clone_ref(py);
     let view = if cfg.is_dict(id) {
         Py::new(py, base.add_subclass(PyDictConfig { tree, id }))?.into_any()
+    } else if cfg.is_tuple(id) {
+        Py::new(py, base.add_subclass(PyTupleConfig(PyListConfig { tree, id })))?.into_any()
     } else {
         Py::new(py, base.add_subclass(PyListConfig { tree, id }))?.into_any()
     };
@@ -563,6 +569,7 @@ fn add_all(m: &Bound<PyModule>) -> PyResult<()> {
     m.add_class::<PyContainer>()?;
     m.add_class::<PyDictConfig>()?;
     m.add_class::<PyListConfig>()?;
+    m.add_class::<PyTupleConfig>()?;
     m.add_class::<PyOmegaConf>()?;
     m.add_class::<node::PyValueNode>()?;
     m.add_class::<PyFlagOverride>()?;

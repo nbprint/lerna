@@ -58,7 +58,7 @@ from lerna.types import ConvertMode
 # always ListConfig and tuple configurations do not exist.
 # OmegaConf before 2.4 raises AttributeError when merging into a node whose
 # content is None or MISSING.
-_CAN_MERGE_INTO_EMPTY_NODE = hasattr(OmegaConf, "is_sequence")
+_CAN_MERGE_INTO_EMPTY_NODE = "_allow_readonly_target" in inspect.signature(DictConfig._merge_with).parameters
 
 if hasattr(OmegaConf, "is_sequence"):
     _is_sequence_config = OmegaConf.is_sequence

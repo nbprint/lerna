@@ -312,7 +312,12 @@ impl Config {
                 items.push(value);
             }
         }
-        self.assign_input(dest, &Input::List(items))
+        let input = if self.is_tuple(dest) {
+            Input::Tuple(items)
+        } else {
+            Input::List(items)
+        };
+        self.assign_input(dest, &input)
     }
 
     /// Set the value at a key path below `id`, creating the dicts on the way, as

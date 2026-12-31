@@ -14,6 +14,16 @@ from lerna.lerna import omegaconf as rust
 
 BASELINE = Path(__file__).with_name("xfails.txt")
 CRASHES = set(BASELINE.with_name("crashes.txt").read_text().splitlines())
+# These 2.3 tests require mutable lists or ignore the declared tuple length.
+LEGACY_TUPLES = {
+    "tests/structured_conf/test_structured_config.py::TestConfigs::test_list_examples[dataclasses-TupleExamples]",
+    "tests/structured_conf/test_structured_config.py::TestConfigs::test_list_examples[attr_classes-TupleExamples]",
+    "tests/structured_conf/test_structured_config.py::TestConfigs::test_set_list_correct_type[dataclasses]",
+    "tests/structured_conf/test_structured_config.py::TestConfigs::test_set_list_correct_type[attr_classes]",
+    "tests/test_basic_ops_list.py::test_list_config_with_tuple",
+    "tests/test_create.py::test_create_value[input_7-expected7]",
+    "tests/test_merge.py::test_merge_no_eq_verify[a_0-b_0-expected0-merge]",
+}
 PythonOmegaConf = oc.OmegaConf
 PythonContainer = oc.Container
 replacements = {}
@@ -70,12 +80,14 @@ def pytest_collection_modifyitems(config, items):
                     data = PythonOmegaConf.to_container(value, resolve=False)
                     setattr(module, attr, rust.OmegaConf.create(data, flags={"allow_objects": True}))
     known = set(BASELINE.read_text(encoding="utf-8").splitlines()) - {""}
-    stale = (known | CRASHES) - {item.nodeid for item in items}
+    stale = (known | CRASHES | LEGACY_TUPLES) - {item.nodeid for item in items}
     if stale and config.args == ["tests"]:
         raise pytest.UsageError(f"Unknown upstream cases: {sorted(stale)[:5]}")
     for item in items:
         if item.nodeid in CRASHES:
             item.add_marker(pytest.mark.xfail(run=False, reason="Native crash or parent cycle"))
+        elif item.nodeid in LEGACY_TUPLES:
+            item.add_marker(pytest.mark.xfail(strict=True, reason="OmegaConf 2.4 preserves tuples"))
         elif item.nodeid in known:
             item.add_marker(pytest.mark.xfail(strict=True, reason="Rust OmegaConf compatibility"))
 

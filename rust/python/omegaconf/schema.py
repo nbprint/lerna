@@ -6,6 +6,7 @@ classes, enums and type hints with plain tuples that the Rust side turns into sc
 """
 
 import dataclasses
+import difflib
 import enum
 import pathlib
 import sys
@@ -15,6 +16,14 @@ import typing
 
 class _EscapedMissing(str):
     """A decoded literal that must not be parsed again on assignment."""
+
+
+def key_suggestion(key, keys):
+    matches = difflib.get_close_matches(key, keys)
+    if not matches:
+        return ""
+    label = "Did you mean" if len(matches) == 1 else "Did you mean one of"
+    return f". {label}: {', '.join(map(repr, matches))}?"
 
 
 class SCMode(enum.Enum):
@@ -65,10 +74,11 @@ def hint(tp):
             raise ValueError(f"Unions of several types are not supported: {tp}")
         inner = hint(rest[0])
         return inner if len(rest) == len(args) or inner == ("any",) else ("optional", inner)
-    if origin in (list, tuple) or tp in (list, tuple):
-        if origin is tuple and len(set(args) - {Ellipsis}) > 1:
-            # Fixed tuples have per-position annotations, not one element type.
-            return ("list", ("any",))
+    if origin is tuple or tp is tuple:
+        if tp in (tuple, typing.Tuple) or (args and args[-1] is Ellipsis):
+            return ("variadic_tuple", hint(args[0]) if args else ("any",))
+        return ("tuple", tuple(hint(arg) for arg in args))
+    if origin is list or tp is list:
         return ("list", hint(args[0]) if args else ("any",))
     if origin is dict or tp is dict:
         return ("dict", hint(args[1]) if args else ("any",))

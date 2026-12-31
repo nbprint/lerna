@@ -177,6 +177,9 @@ fn type_spec(hint: &Bound<'_, PyAny>, objects: bool) -> PyResult<TypeSpec> {
         "str" => TypeSpec::required(Type::Str),
         "path" => TypeSpec::required(Type::Path),
         "list" => TypeSpec::required(Type::List(Box::new(inner()?))),
+        "variadic_tuple" => TypeSpec::required(Type::VariadicTuple(Box::new(inner()?))),
+        "tuple" => TypeSpec::required(Type::Tuple(hint.get_item(1)?.try_iter()?
+            .map(|field| type_spec(&field?, objects)).collect::<PyResult<_>>()?)),
         "dict" => TypeSpec::required(Type::Dict(Box::new(inner()?))),
         "enum" => TypeSpec::required(Type::Enum(enum_ref(&hint.get_item(1)?)?)),
         "struct" => TypeSpec::required(Type::Struct(struct_ref_with(&hint.get_item(1)?, objects)?)),
@@ -260,7 +263,7 @@ pub(crate) fn to_input_with(obj: &Bound<'_, PyAny>, objects: bool) -> PyResult<I
         for item in obj.try_iter()? {
             items.push(to_input_with(&item?, objects)?);
         }
-        return Ok(if obj.is_instance_of::<PyTuple>() {
+        return Ok(if obj.is_exact_instance_of::<PyTuple>() {
             Input::Tuple(items)
         } else {
             Input::List(items)
