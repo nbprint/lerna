@@ -362,9 +362,10 @@ fn py_type(py: Python<'_>, ty: &Type) -> PyResult<Py<PyAny>> {
         Type::Path => py.import("pathlib")?.getattr("Path")?.unbind(),
         Type::List(spec) => typing.getattr("List")?.get_item(element(spec)?)?.unbind(),
         Type::VariadicTuple(spec) => typing.getattr("Tuple")?.get_item((element(spec)?, py.Ellipsis()))?.unbind(),
-        Type::Tuple(fields) => {
+        Type::Tuple(fields) | Type::Union(fields) => {
             let args = fields.iter().map(element).collect::<PyResult<Vec<_>>>()?;
-            typing.getattr("Tuple")?.get_item(PyTuple::new(py, args)?)?.unbind()
+            let name = if matches!(ty, Type::Union(_)) { "Union" } else { "Tuple" };
+            typing.getattr(name)?.get_item(PyTuple::new(py, args)?)?.unbind()
         }
         Type::Dict(spec) => typing
             .getattr("Dict")?

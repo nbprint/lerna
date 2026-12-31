@@ -178,8 +178,18 @@ fn type_spec(hint: &Bound<'_, PyAny>, objects: bool) -> PyResult<TypeSpec> {
         "path" => TypeSpec::required(Type::Path),
         "list" => TypeSpec::required(Type::List(Box::new(inner()?))),
         "variadic_tuple" => TypeSpec::required(Type::VariadicTuple(Box::new(inner()?))),
-        "tuple" => TypeSpec::required(Type::Tuple(hint.get_item(1)?.try_iter()?
-            .map(|field| type_spec(&field?, objects)).collect::<PyResult<_>>()?)),
+        "tuple" | "union" => {
+            let fields = hint.get_item(1)?.try_iter()?
+                .map(|field| type_spec(&field?, objects)).collect::<PyResult<Vec<_>>>()?;
+            if kind == "tuple" {
+                TypeSpec::required(Type::Tuple(fields))
+            } else {
+                if fields.iter().any(|field| !matches!(field.ty, Type::Struct(_) | Type::Bool | Type::Int | Type::Float | Type::Str)) {
+                    return Err(super::ValidationError::new_err("Unsupported union member"));
+                }
+                TypeSpec::required(Type::Union(fields))
+            }
+        }
         "dict" => TypeSpec::required(Type::Dict(Box::new(inner()?))),
         "enum" => TypeSpec::required(Type::Enum(enum_ref(&hint.get_item(1)?)?)),
         "struct" => TypeSpec::required(Type::Struct(struct_ref_with(&hint.get_item(1)?, objects)?)),

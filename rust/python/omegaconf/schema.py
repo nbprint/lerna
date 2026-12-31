@@ -70,9 +70,7 @@ def hint(tp):
     args = typing.get_args(tp)
     if origin is typing.Union or origin is types.UnionType:
         rest = [arg for arg in args if arg is not type(None)]
-        if len(rest) != 1:
-            raise ValueError(f"Unions of several types are not supported: {tp}")
-        inner = hint(rest[0])
+        inner = hint(rest[0]) if len(rest) == 1 else ("union", tuple(hint(arg) for arg in rest))
         return inner if len(rest) == len(args) or inner == ("any",) else ("optional", inner)
     if origin is tuple or tp is tuple:
         if tp in (tuple, typing.Tuple) or (args and args[-1] is Ellipsis):

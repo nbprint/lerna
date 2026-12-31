@@ -104,6 +104,44 @@ class TestDictConfigBasic:
             _ = cfg["nonexistent"]
 
 
+def test_structured_union_assignment() -> None:
+    @dataclass
+    class Item:
+        count: int = 1
+
+    @dataclass
+    class Other:
+        name: str = "other"
+
+    @dataclass
+    class Record:
+        item: Item | int | None = field(default_factory=Item)
+        choice: Item | Other = field(default_factory=Item)
+
+    cfg = OmegaConf.structured(Record)
+    original = cfg.item
+    cfg.item = 3
+    assert cfg.item == 3 and original.count == 1
+    for invalid in ("3", True, Other()):
+        with pytest.raises(rust_omegaconf.ValidationError):
+            cfg.item = invalid
+        assert cfg.item == 3
+    cfg.item = None
+    assert cfg.item is None
+    cfg.item = {"count": 2}
+    assert OmegaConf.get_type(cfg.item) is Item and cfg.item.count == 2
+    cfg.choice = {"count": 3}
+    assert OmegaConf.get_type(cfg.choice) is Item and cfg.choice.count == 3
+    with pytest.raises(rust_omegaconf.ValidationError):
+        cfg.choice = 5
+    cfg.item = Item(4)
+    assert OmegaConf.get_type(cfg.item) is Item and cfg.item.count == 4
+    merged = OmegaConf.merge(cfg, {"choice": Other()})
+    assert OmegaConf.get_type(merged.choice) is Other
+    assert OmegaConf.get_type(cfg.choice) is Item
+    assert OmegaConf.to_object(merged) == Record(Item(4), Other())
+
+
 class TestTupleConfig:
     def test_nested_tuple(self) -> None:
         cfg = OmegaConf.create({"n": 3, "pair": ("${n}", [4])})

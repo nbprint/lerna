@@ -8,7 +8,7 @@ use super::config::{convert, err, Config, Content, NodeId, Resolved, Type};
 use super::errors::{ErrorKind, OmegaConfError, Result};
 use super::grammar::{self, insert_key, Element, Interpolation, Part};
 use super::resolvers::{self, ResolverContext};
-use super::schema::Input;
+use super::schema::{Input, ObjectType};
 use super::text::py_str;
 use crate::config::{ConfigDict, ConfigValue};
 
@@ -88,6 +88,13 @@ impl Config {
             }
         })?;
         // A typed value node validates what its interpolation resolves to.
+        if let (Type::Union(members), Resolved::Node(target)) = (&node.spec.ty, &resolved) {
+            if let Some(ObjectType::Struct(actual)) = self.object_type(*target) {
+                if members.iter().any(|member| matches!(member.ty, Type::Struct(expected) if actual.is_subclass_of(expected))) {
+                    return Ok(resolved);
+                }
+            }
+        }
         if matches!(
             node.spec.ty,
             Type::Any
@@ -516,8 +523,8 @@ impl Config {
                 "Recursive interpolation detected",
             ));
         }
-        let result = match &self.node(target).content {
-            Content::List(children) => {
+        let result = match (&self.node(target).content, self.object_type(target)) {
+            (Content::List(children), _) => {
                 let items = children
                     .iter()
                     .map(|child| self.resolved_input(*child, active))
@@ -528,7 +535,14 @@ impl Config {
                     Input::List(items)
                 }
             }
-            Content::Dict(children) => Input::Dict(
+            (Content::Dict(children), Some(ObjectType::Struct(reference))) => Input::Struct(
+                reference,
+                children
+                    .iter()
+                    .map(|(key, child)| Ok((key.clone(), self.resolved_input(*child, active)?)))
+                    .collect::<Result<_>>()?,
+            ),
+            (Content::Dict(children), _) => Input::Dict(
                 children
                     .iter()
                     .map(|(name, child)| {
