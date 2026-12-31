@@ -66,6 +66,7 @@ impl ErrorKind {
 pub struct OmegaConfError {
     pub kind: ErrorKind,
     pub message: String,
+    pub full_key: Option<String>,
 }
 
 impl OmegaConfError {
@@ -73,6 +74,7 @@ impl OmegaConfError {
         Self {
             kind,
             message: message.into(),
+            full_key: None,
         }
     }
 }

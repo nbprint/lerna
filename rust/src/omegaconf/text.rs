@@ -22,6 +22,7 @@ pub(crate) fn py_repr(value: &ConfigValue) -> String {
         ConfigValue::Bool(true) => "True".to_string(),
         ConfigValue::Bool(false) => "False".to_string(),
         ConfigValue::Int(i) => i.to_string(),
+        ConfigValue::BigInt(i) => i.to_string(),
         ConfigValue::Float(f) => float_repr(*f),
         ConfigValue::String(text) | ConfigValue::Interpolation(text) => str_repr(text),
         ConfigValue::Missing => "'???'".to_string(),
@@ -133,15 +134,27 @@ fn strip_underscores(text: &str) -> Option<String> {
 }
 
 /// `int(text)` for base 10.
-pub(crate) fn parse_int(text: &str) -> Option<i64> {
+pub(crate) fn parse_int(text: &str) -> Option<ConfigValue> {
     let text = text.trim();
     let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
     if digits.is_empty() || !digits.bytes().all(|c| c.is_ascii_digit() || c == b'_') {
         return None;
     }
     let digits = strip_underscores(digits)?;
-    let value: i64 = digits.parse().ok()?;
-    Some(if text.starts_with('-') { -value } else { value })
+    if let Ok(value) = digits.parse::<i64>() {
+        return Some(ConfigValue::Int(if text.starts_with('-') {
+            -value
+        } else {
+            value
+        }));
+    }
+    let magnitude = digits.parse::<num_bigint::BigInt>().ok()?;
+    let value = if text.starts_with('-') {
+        -magnitude
+    } else {
+        magnitude
+    };
+    Some(ConfigValue::from(value))
 }
 
 /// `[0-9](_?[0-9])*` at the front of `bytes`, returning what follows it.
@@ -245,10 +258,10 @@ mod tests {
 
     #[test]
     fn test_parse_int() {
-        assert_eq!(parse_int("10"), Some(10));
-        assert_eq!(parse_int(" -1_000 "), Some(-1000));
-        assert_eq!(parse_int("+7"), Some(7));
-        assert_eq!(parse_int("007"), Some(7));
+        assert_eq!(parse_int("10"), Some(ConfigValue::Int(10)));
+        assert_eq!(parse_int(" -1_000 "), Some(ConfigValue::Int(-1000)));
+        assert_eq!(parse_int("+7"), Some(ConfigValue::Int(7)));
+        assert_eq!(parse_int("007"), Some(ConfigValue::Int(7)));
         for text in ["", "1.0", "1__0", "_1", "1_", "abc", "--1", "1e3"] {
             assert_eq!(parse_int(text), None, "{text}");
         }

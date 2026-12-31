@@ -52,6 +52,8 @@ pub enum ObjectType {
 #[derive(Debug, Clone)]
 pub enum Input {
     Value(ConfigValue),
+    /// A nested config retains its schema, flags and typed keys in untyped fields.
+    Config(Box<super::Config>),
     /// An enum member, by name.
     Enum(EnumRef, String),
     List(Vec<Input>),
@@ -72,6 +74,7 @@ impl Input {
     pub fn to_value(&self) -> ConfigValue {
         match self {
             Input::Value(value) => value.clone(),
+            Input::Config(cfg) => cfg.to_input(cfg.root()).to_value(),
             Input::Enum(_, name) => ConfigValue::String(name.clone()),
             Input::List(items) => ConfigValue::List(items.iter().map(Input::to_value).collect()),
             Input::Dict(items) => {
@@ -95,19 +98,28 @@ impl Input {
     }
 }
 
-static STRUCTS: RwLock<Vec<Option<Arc<StructDef>>>> = RwLock::new(Vec::new());
+type Factory = Arc<dyn Fn() -> super::errors::Result<Input> + Send + Sync>;
+
+#[derive(Default)]
+struct Registration {
+    identity: Option<StructRef>,
+    definition: Option<Arc<StructDef>>,
+    factory: Option<Factory>,
+}
+
+static STRUCTS: RwLock<Vec<Registration>> = RwLock::new(Vec::new());
 static ENUMS: RwLock<Vec<Arc<EnumDef>>> = RwLock::new(Vec::new());
 
 /// Reserve a reference for a struct that is defined later with [`define_struct`].
 pub fn reserve_struct() -> StructRef {
     let mut structs = STRUCTS.write().unwrap();
-    structs.push(None);
+    structs.push(Registration::default());
     StructRef(structs.len() - 1)
 }
 
 /// Define a struct whose reference was reserved.
 pub fn define_struct(reference: StructRef, def: StructDef) {
-    STRUCTS.write().unwrap()[reference.0] = Some(Arc::new(def));
+    STRUCTS.write().unwrap()[reference.0].definition = Some(Arc::new(def));
 }
 
 /// Register a struct that does not refer to itself.
@@ -124,9 +136,30 @@ pub fn register_enum(def: EnumDef) -> EnumRef {
 }
 
 impl StructRef {
+    /// Schemas with different conversion policies can describe the same class.
+    pub fn set_identity(self, original: StructRef) {
+        STRUCTS.write().unwrap()[self.0].identity = Some(original);
+    }
+
     /// The definition, or `None` while the reference is only reserved.
     pub fn get(self) -> Option<Arc<StructDef>> {
-        STRUCTS.read().unwrap()[self.0].clone()
+        STRUCTS.read().unwrap()[self.0].definition.clone()
+    }
+
+    /// Language bindings can defer default factories until a merge needs an instance.
+    pub fn set_factory(
+        self,
+        factory: impl Fn() -> super::errors::Result<Input> + Send + Sync + 'static,
+    ) {
+        STRUCTS.write().unwrap()[self.0].factory = Some(Arc::new(factory));
+    }
+
+    pub(crate) fn materialize(self) -> super::errors::Result<Input> {
+        let factory = STRUCTS.read().unwrap()[self.0].factory.clone();
+        match factory {
+            Some(create) => create(),
+            None => Ok(self.instance()),
+        }
     }
 
     pub fn name(self) -> String {
@@ -136,7 +169,14 @@ impl StructRef {
 
     /// Whether this struct is `other` or derives from it.
     pub fn is_subclass_of(self, other: StructRef) -> bool {
-        self == other || self.get().is_some_and(|def| def.bases.contains(&other))
+        let registrations = STRUCTS.read().unwrap();
+        let identity = |r: StructRef| registrations[r.0].identity.unwrap_or(r);
+        let expected = identity(other);
+        identity(self) == expected
+            || registrations[self.0]
+                .definition
+                .as_ref()
+                .is_some_and(|def| def.bases.iter().any(|&base| identity(base) == expected))
     }
 
     /// A new instance holding the default value of each field.

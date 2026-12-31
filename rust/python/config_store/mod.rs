@@ -12,7 +12,7 @@ use lerna::config_store::{self, ConfigNode as RustConfigNode};
 fn config_value_to_py(py: Python, value: &ConfigValue) -> PyResult<Py<PyAny>> {
     match value {
         ConfigValue::Null => Ok(py.None()),
-        ConfigValue::Object(_) => crate::config::config_value_to_py(py, value),
+        ConfigValue::Object(_) | ConfigValue::BigInt(_) => crate::config::config_value_to_py(py, value),
         ConfigValue::Bool(b) => Ok((*b).into_pyobject(py)?.to_owned().into_any().unbind()),
         ConfigValue::Int(i) => Ok((*i).into_pyobject(py)?.to_owned().into_any().unbind()),
         ConfigValue::Float(f) => Ok((*f).into_pyobject(py)?.to_owned().into_any().unbind()),

@@ -215,15 +215,17 @@ pub(crate) fn convert(ty: &Type, value: &ConfigValue) -> Result<ConfigValue> {
         (Type::Bool, ConfigValue::Bool(_)) => Some(value.clone()),
         (Type::Bool, ConfigValue::Int(i)) => Some(ConfigValue::Bool(*i != 0)),
         (Type::Bool, ConfigValue::String(text)) => match parse_int(text) {
-            Some(i) => Some(ConfigValue::Bool(i != 0)),
+            Some(i) => Some(ConfigValue::Bool(i != ConfigValue::Int(0))),
             None => match text.to_lowercase().as_str() {
                 "yes" | "y" | "on" | "true" => Some(ConfigValue::Bool(true)),
                 "no" | "n" | "off" | "false" => Some(ConfigValue::Bool(false)),
                 _ => None,
             },
         },
-        (Type::Int, ConfigValue::Int(_)) => Some(value.clone()),
-        (Type::Int, ConfigValue::String(text)) => parse_int(text).map(ConfigValue::Int),
+        (Type::Int, ConfigValue::Int(_) | ConfigValue::BigInt(_)) => Some(value.clone()),
+        (Type::Bool, ConfigValue::BigInt(_)) => Some(ConfigValue::Bool(true)),
+        (Type::Float, ConfigValue::BigInt(_)) => value.as_float().map(ConfigValue::Float),
+        (Type::Int, ConfigValue::String(text)) => parse_int(text),
         (Type::Float, ConfigValue::Float(_)) => Some(value.clone()),
         (Type::Float, ConfigValue::Int(i)) => Some(ConfigValue::Float(*i as f64)),
         (Type::Float, ConfigValue::String(text)) => parse_float(text).map(ConfigValue::Float),
@@ -239,7 +241,15 @@ pub(crate) fn convert(ty: &Type, value: &ConfigValue) -> Result<ConfigValue> {
     converted.ok_or_else(|| {
         err(
             ErrorKind::Validation,
-            format!("Value {} could not be converted to {ty}", py_repr(value)),
+            format!(
+                "Value {} could not be converted to {}",
+                py_repr(value),
+                if *ty == Type::Int {
+                    "Integer".to_string()
+                } else {
+                    ty.to_string()
+                }
+            ),
         )
     })
 }
@@ -392,6 +402,11 @@ impl Config {
 
     /// Create a detached node of type `spec` holding `input`.
     pub(crate) fn wrap_input(&mut self, spec: &TypeSpec, input: &Input) -> Result<NodeId> {
+        if let Input::Config(cfg) = input {
+            if spec.ty == Type::Any {
+                return Ok(self.graft(cfg, cfg.root()));
+            }
+        }
         let id = self.alloc(spec.clone());
         self.assign_input(id, input)?;
         Ok(id)
@@ -401,6 +416,15 @@ impl Config {
     pub(crate) fn assign_input(&mut self, id: NodeId, input: &Input) -> Result<()> {
         let spec = self.node(id).spec.clone();
         let mismatch = |input: &Input| {
+            if spec.ty == Type::Int {
+                return err(
+                    ErrorKind::Validation,
+                    format!(
+                        "Value '{}' could not be converted to Integer",
+                        py_repr(&input.to_value())
+                    ),
+                );
+            }
             err(
                 ErrorKind::Validation,
                 format!(
@@ -412,6 +436,7 @@ impl Config {
         };
         let (content, object) = match input {
             Input::Value(value) => return self.assign(id, value),
+            Input::Config(cfg) => return self.assign_input(id, &cfg.to_input(cfg.root())),
             Input::Enum(reference, name) => {
                 let value = match &spec.ty {
                     Type::Any => ConfigValue::String(name.clone()),
@@ -763,13 +788,12 @@ impl Config {
 
     pub(crate) fn check_writable(&self, id: NodeId) -> Result<()> {
         if self.get_flag(id, "readonly") == Some(true) {
-            return Err(err(
+            let mut error = err(
                 ErrorKind::Readonly,
-                format!(
-                    "Cannot change read-only config container: '{}'",
-                    self.full_key(id)
-                ),
-            ));
+                "Cannot change read-only config container",
+            );
+            error.full_key = Some(self.full_key(id));
+            return Err(error);
         }
         Ok(())
     }
@@ -788,7 +812,7 @@ impl Config {
             )),
             Content::Dict(_) if self.get_flag(id, "struct") == Some(true) => Err(err(
                 ErrorKind::ConfigKey,
-                format!("Key '{key}' is not in struct: '{}'", self.full_key(id)),
+                format!("Key '{key}' is not in struct"),
             )),
             Content::Dict(_) => Ok(()),
             Content::List(_) => Err(err(

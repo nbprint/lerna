@@ -151,7 +151,7 @@ impl Config {
     /// container of its type has: the defaults of its struct, or nothing.
     fn expand(&mut self, id: NodeId, dict: bool) -> Result<()> {
         if let Type::Struct(reference) = self.spec(id).ty {
-            self.assign_input(id, &reference.instance())
+            self.assign_input(id, &reference.materialize()?)
         } else if dict {
             self.assign(id, &ConfigValue::Dict(ConfigDict::new()))
         } else {
@@ -202,6 +202,14 @@ impl Config {
             let src_missing = src.is_missing(src_child);
             let mut target = self.child(dest, key);
             if let Some(child) = target {
+                // A missing schema field keeps the existing value but supplies
+                // its declared type, including whether None is allowed.
+                if src_missing
+                    && self.spec(child).ty == Type::Any
+                    && src.spec(src_child).ty != Type::Any
+                {
+                    self.nodes[child.0].spec = src.spec(src_child).clone();
+                }
                 if self.is_container(child)
                     && self.is_none(child)
                     && !src_missing
@@ -241,7 +249,7 @@ impl Config {
                         // defaults of that struct.
                         Type::Struct(reference) if plain_dict => {
                             self.check_new_key(dest, key)?;
-                            let child = self.wrap_input(&element, &reference.instance())?;
+                            let child = self.wrap_input(&element, &reference.materialize()?)?;
                             self.attach(dest, key, child);
                             self.merge_nodes(child, src, src_child, mode)?;
                         }
@@ -290,7 +298,7 @@ impl Config {
                 Type::Struct(reference) if plain_dict => {
                     let mut item = Config::from_input(
                         &TypeSpec::required(element.ty.clone()),
-                        &reference.instance(),
+                        &reference.materialize()?,
                     )?;
                     item.merge_nodes(item.root, src, child, mode)?;
                     item.to_input(item.root)
@@ -339,6 +347,7 @@ impl Config {
         let empty = ConfigValue::Dict(ConfigDict::new());
         let mut current = id;
         for part in path {
+            let part = &self.update_key(current, part);
             let child = self.select_one(current, part, false)?;
             if !child.is_some_and(|child| self.is_container(child)) {
                 if force_add {
@@ -360,9 +369,11 @@ impl Config {
             };
         }
         let apply = |cfg: &mut Self| -> Result<()> {
+            let last = &cfg.update_key(current, last);
             let container = matches!(
                 value,
                 Input::List(_)
+                    | Input::Config(_)
                     | Input::Dict(_)
                     | Input::Struct(..)
                     | Input::Value(ConfigValue::Dict(_) | ConfigValue::List(_))
@@ -382,6 +393,17 @@ impl Config {
         } else {
             apply(self)
         }
+    }
+
+    fn update_key(&self, id: NodeId, key: &str) -> String {
+        if self.is_list(id) {
+            if let Ok(index) = key.parse::<isize>() {
+                if index < 0 {
+                    return (self.len(id) as isize + index).to_string();
+                }
+            }
+        }
+        key.to_string()
     }
 }
 

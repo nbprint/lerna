@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use pyo3::exceptions::{PyAttributeError, PyKeyError, PyTypeError};
+use pyo3::exceptions::{PyKeyError, PyTypeError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyIterator, PyList, PyTuple};
 
@@ -34,7 +34,14 @@ impl PyDictConfig {
     fn get_item(&self, py: Python<'_>, name: &str) -> PyResult<Py<PyAny>> {
         let (tree, id) = self.at(py)?;
         read(py, &tree, |cfg| {
-            let resolved = cfg.get(id, name).map_err(to_py_err)?;
+            let resolved = cfg.get(id, name).map_err(|mut err| {
+                if err.kind == ErrorKind::ConfigKey {
+                    if let Some(ObjectType::Struct(reference)) = cfg.object_type(id) {
+                        err.message = format!("Key '{name}' not in '{}'", reference.name());
+                    }
+                }
+                super::error_at(py, cfg, id, name, err)
+            })?;
             resolved_to_py(py, &tree, cfg, resolved)
         })
     }
@@ -48,10 +55,12 @@ impl PyDictConfig {
         let (tree, id) = self.at(py)?;
         let value = to_input_with(value, allows_objects(py, &tree, id)?)?;
         let (name, typed) = key_of(key)?;
-        write(py, &tree, |cfg| match typed {
+        let mut owner = tree.bind(py).try_borrow_mut()?;
+        let cfg = &mut owner.cfg;
+        match typed {
             Some(typed) => cfg.set_typed_key_input(id, typed, &value),
             None => cfg.set_input(id, &name, &value),
-        })
+        }.map_err(|err| super::error_at(py, cfg, id, &name, err))
     }
 
     /// The keys as Python objects, with the type they were given.
@@ -74,16 +83,16 @@ impl PyDictConfig {
 #[pymethods]
 impl PyDictConfig {
     #[new]
-    #[pyo3(signature = (content=None, *, ref_type=None, element_type=None, is_optional=true, flags=None))]
+    #[pyo3(signature = (content=Python::attach(|py| PyDict::new(py).into_any().unbind()), *, ref_type=None, element_type=None, is_optional=true, flags=None))]
     fn new(
         py: Python<'_>,
-        content: Option<&Bound<'_, PyAny>>,
+        content: Py<PyAny>,
         ref_type: Option<&Bound<'_, PyAny>>,
         element_type: Option<&Bound<'_, PyAny>>,
         is_optional: bool,
         flags: Option<HashMap<String, bool>>,
     ) -> PyResult<PyClassInitializer<Self>> {
-        let cfg = construct(py, content, ref_type, element_type, is_optional, flags, false)?;
+        let cfg = construct(py, content.bind(py), ref_type, element_type, is_optional, flags, false)?;
         let id = cfg.root();
         if !cfg.is_dict(id) {
             return Err(super::ValidationError::new_err(
@@ -101,7 +110,7 @@ impl PyDictConfig {
     fn __getattr__(&self, py: Python<'_>, name: &str) -> PyResult<Py<PyAny>> {
         self.get_item(py, name).map_err(|error| {
             if error.is_instance_of::<PyKeyError>(py) {
-                PyAttributeError::new_err(format!("Missing key {name}"))
+                super::attribute_error(py, error)
             } else {
                 error
             }
@@ -125,11 +134,7 @@ impl PyDictConfig {
     ) -> PyResult<()> {
         self.set_item(py, name, value).map_err(|error| {
             if error.is_instance_of::<PyKeyError>(py) {
-                let message = error.value(py).getattr("args").and_then(|args| args.get_item(0));
-                match message {
-                    Ok(message) => PyAttributeError::new_err(message.to_string()),
-                    Err(_) => error,
-                }
+                super::attribute_error(py, error)
             } else {
                 error
             }
@@ -139,7 +144,9 @@ impl PyDictConfig {
     fn __delitem__(&self, py: Python<'_>, key: &Bound<'_, PyAny>) -> PyResult<()> {
         let (tree, id) = self.at(py)?;
         let (name, _) = key_of(key)?;
-        write(py, &tree, |cfg| cfg.delete(id, &name))
+        let mut owner = tree.bind(py).try_borrow_mut()?;
+        let cfg = &mut owner.cfg;
+        cfg.delete(id, &name).map_err(|err| super::error_at(py, cfg, id, &name, err))
     }
 
     /// A key is in the config if it has a value that is not missing.

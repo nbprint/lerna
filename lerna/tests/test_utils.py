@@ -34,7 +34,7 @@ from lerna.errors import (
     HydraDeprecationError,
     InstantiationException,
 )
-from lerna.omegaconf import DictConfig, OmegaConf
+from lerna.omegaconf import BACKEND, DictConfig, OmegaConf
 from lerna.test_utils.test_utils import (
     assert_multiline_regex_search,
     assert_regex_match,
@@ -665,7 +665,9 @@ class TestRunAndReport:
             run_and_report(self.DemoFunctions.omegaconf_job_wrapper)
         output = mock_stderr.getvalue()
         assert "in job_calling_omconf" in output
-        assert "omegaconf/omegaconf.py" in output.replace("\\", "/")
+        assert "OmegaConf.resolve(123)" in output
+        if BACKEND == "python":
+            assert "omegaconf/omegaconf.py" in output.replace("\\", "/")
 
     def test_simplified_traceback_with_only_omegaconf_frames(self) -> None:
         mock_stderr = io.StringIO()

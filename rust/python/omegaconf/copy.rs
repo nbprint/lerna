@@ -21,6 +21,12 @@ pub(crate) fn deep_copy(py: Python<'_>, tree: &Py<PyTree>, id: NodeId) -> PyResu
         let copy = read(py, tree, |cfg| Ok(cfg.extract(id)))?;
         return new_config(py, copy);
     }
+    // A resolver may copy a child while the tree is borrowed for interpolation.
+    if tree.bind(py).try_borrow_mut().is_err() {
+        let copy = read(py, tree, |cfg| Ok(cfg.clone()))?;
+        let private = Py::new(py, PyTree::new(copy))?;
+        return read(py, &private, |cfg| node_view(py, private.clone_ref(py), cfg, id));
+    }
     let copy = write(py, tree, |cfg| Ok(cfg.duplicate(id)))?;
     read(py, tree, |cfg| node_view(py, tree.clone_ref(py), cfg, copy))
 }
@@ -159,8 +165,8 @@ pub(crate) fn from_state(
 }
 
 /// What `pickle` stores for a node: its whole config and the keys that lead to it, so
-/// that its interpolations still resolve. A node its parent does not list is stored
-/// on its own.
+/// that its interpolations still resolve. A detached node can still inherit
+/// interpolation context from a parent that does not list it.
 pub(crate) fn reduce<'py>(
     py: Python<'py>,
     tree: &Py<PyTree>,
@@ -183,17 +189,18 @@ pub(crate) fn reduce<'py>(
             path.push(config_value_to_py(py, &key)?);
             top = parent;
         }
-        if cfg.parent(top).is_some() {
-            path.clear();
-            top = id;
-        }
+        let context = cfg.parent(top).map(|parent| -> PyResult<_> {
+            let parent = node_view(py, tree.clone_ref(py), cfg, parent)?;
+            let key = cfg.key_of(top).map(|key| config_value_to_py(py, &key)).transpose()?;
+            Ok((parent, key))
+        }).transpose()?;
         path.reverse();
         let rebuild = py.get_type::<PyOmegaConf>().getattr("_from_state")?;
         PyTuple::new(
             py,
             [
                 rebuild.into_any().unbind(),
-                (state(py, cfg, top)?, path).into_pyobject(py)?.into_any().unbind(),
+                (state(py, cfg, top)?, path, context).into_pyobject(py)?.into_any().unbind(),
             ],
         )
     })

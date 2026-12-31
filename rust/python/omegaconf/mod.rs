@@ -18,12 +18,15 @@ pub use listconfig::PyListConfig;
 pub use omegaconf::{PyConfigValue, PyOmegaConf};
 
 use std::cell::RefCell;
+use std::collections::HashMap;
+use std::sync::Mutex;
 
 use pyo3::create_exception;
-use pyo3::exceptions::{PyException, PyIndexError, PyKeyError, PyTypeError, PyValueError};
+use pyo3::exceptions::{PyException, PyKeyError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple};
+use pyo3::types::{PyWeakrefMethods, PyWeakrefReference};
 
 use lerna::config::{ConfigDict, ConfigValue, Opaque};
 use lerna::omegaconf::{
@@ -70,19 +73,69 @@ fn yaml_error(py: Python<'_>, message: &str) -> PyResult<PyErr> {
     Ok(PyErr::from_value(error))
 }
 
+fn attribute_error(py: Python<'_>, error: PyErr) -> PyErr {
+    let source = error.value(py);
+    let message = source.getattr("args").and_then(|args| args.get_item(0));
+    let Ok(message) = message else { return error };
+    let attr = config_error(py, "ConfigAttributeError", message.to_string());
+    for name in ["full_key", "object_type"] {
+        if let Ok(value) = source.getattr(name) {
+            let _ = attr.value(py).setattr(name, value);
+        }
+    }
+    attr
+}
+
+fn config_error(py: Python<'_>, name: &str, message: String) -> PyErr {
+    match schema::helper(py).and_then(|module| module.call_method1(name, (message,))) {
+        Ok(value) => PyErr::from_value(value),
+        Err(err) => err,
+    }
+}
+
+/// Include the containing node's Python type and the key that failed.
+fn error_at(py: Python<'_>, cfg: &Config, id: NodeId, key: &str, mut error: OmegaConfError) -> PyErr {
+    let mut parent = id;
+    let path = lerna::omegaconf::split_key(key);
+    for part in path.iter().take(path.len().saturating_sub(1)) {
+        let Some(child) = cfg.child(parent, part) else { break };
+        parent = child;
+    }
+    let object = match cfg.object_type(parent) {
+        Some(ObjectType::Struct(reference)) => schema::struct_class(py, reference),
+        _ => None,
+    }.unwrap_or_else(|| if cfg.is_list(parent) {
+        py.get_type::<PyList>().into_any().unbind()
+    } else {
+        py.get_type::<PyDict>().into_any().unbind()
+    });
+    let base = cfg.full_key(id);
+    let full_key = if base.is_empty() { key.to_string() } else if cfg.is_list(id) {
+        format!("{base}[{key}]")
+    } else {
+        format!("{base}.{key}")
+    };
+    let full_key = error.full_key.take().filter(|path| path.len() > full_key.len()).unwrap_or(full_key);
+    let name = object.bind(py).getattr("__name__").map(|s| s.to_string()).unwrap_or_default();
+    error.message.push_str(&format!("\n    full_key: {full_key}\n    object_type={name}"));
+    let err = to_py_err(error);
+    let value = err.value(py);
+    let _ = value.setattr("full_key", full_key);
+    let _ = value.setattr("object_type", object);
+    err
+}
+
 /// Raise the Python exception that matches an error of the Rust implementation.
-///
-/// OmegaConf's key, index, type and value errors also derive from the built-in
-/// exception of the same kind. Only the built-in one is raised here.
 pub(crate) fn to_py_err(error: OmegaConfError) -> PyErr {
     let message = error.message;
     match error.kind {
         ErrorKind::MissingMandatoryValue => MissingMandatoryValue::new_err(message),
         ErrorKind::Validation => ValidationError::new_err(message),
         ErrorKind::Readonly => ReadonlyConfigError::new_err(message),
-        ErrorKind::ConfigKey => PyKeyError::new_err(message),
-        ErrorKind::ConfigType | ErrorKind::Type => PyTypeError::new_err(message),
-        ErrorKind::ConfigIndex => PyIndexError::new_err(message),
+        ErrorKind::ConfigKey => Python::attach(|py| config_error(py, "ConfigKeyError", message)),
+        ErrorKind::ConfigType => Python::attach(|py| config_error(py, "ConfigTypeError", message)),
+        ErrorKind::Type => PyTypeError::new_err(message),
+        ErrorKind::ConfigIndex => Python::attach(|py| config_error(py, "ConfigIndexError", message)),
         ErrorKind::ConfigValue => PyValueError::new_err(message),
         ErrorKind::Yaml => Python::attach(|py| yaml_error(py, &message))
             .unwrap_or_else(|_| PyValueError::new_err(message)),
@@ -101,6 +154,8 @@ pub(crate) fn to_py_err(error: OmegaConfError) -> PyErr {
 #[pyclass(name = "_ConfigTree")]
 pub struct PyTree {
     pub cfg: Config,
+    // Views own the tree, so the reverse links must not keep them alive.
+    views: Mutex<HashMap<NodeId, Py<PyWeakrefReference>>>,
     /// Set once the nodes of this tree have moved into another tree: that tree, and
     /// the offset that was added to the ids.
     moved: Option<(Py<PyTree>, usize)>,
@@ -112,6 +167,7 @@ impl PyTree {
     pub(crate) fn new(cfg: Config) -> Self {
         Self {
             cfg,
+            views: Mutex::default(),
             moved: None,
             attributes: PyOnceLock::new(),
         }
@@ -135,6 +191,9 @@ pub(crate) fn adopt(py: Python<'_>, target: &Py<PyTree>, source: &Py<PyTree>) ->
     let mut from = source.bind(py).try_borrow_mut()?;
     let empty = Config::new(ConfigValue::Dict(Default::default())).map_err(to_py_err)?;
     let offset = into.cfg.absorb(std::mem::replace(&mut from.cfg, empty));
+    into.views.get_mut().unwrap().extend(
+        from.views.get_mut().unwrap().drain().map(|(id, view)| (id.offset(offset), view)),
+    );
     from.moved = Some((target.clone_ref(py), offset));
     Ok(offset)
 }
@@ -163,7 +222,7 @@ pub(crate) fn locate(py: Python<'_>, tree: &Py<PyTree>, id: NodeId) -> PyResult<
 }
 
 /// Base class of DictConfig and ListConfig, for `isinstance(obj, Container)`.
-#[pyclass(name = "Container", subclass, frozen)]
+#[pyclass(name = "Container", subclass, frozen, weakref)]
 pub struct PyContainer {}
 
 #[pymethods]
@@ -254,12 +313,24 @@ pub(crate) fn node_view(
     cfg: &Config,
     id: NodeId,
 ) -> PyResult<Py<PyAny>> {
-    let base = PyClassInitializer::from(PyContainer {});
-    if cfg.is_dict(id) {
-        Ok(Py::new(py, base.add_subclass(PyDictConfig { tree, id }))?.into_any())
-    } else {
-        Ok(Py::new(py, base.add_subclass(PyListConfig { tree, id }))?.into_any())
+    let owner = tree.bind(py).try_borrow()?;
+    if let Some(view) = owner.views.lock().unwrap().get(&id).and_then(|weak| weak.bind(py).upgrade()) {
+        return Ok(view.unbind());
     }
+    let base = PyClassInitializer::from(PyContainer {});
+    let tree = tree.clone_ref(py);
+    let view = if cfg.is_dict(id) {
+        Py::new(py, base.add_subclass(PyDictConfig { tree, id }))?.into_any()
+    } else {
+        Py::new(py, base.add_subclass(PyListConfig { tree, id }))?.into_any()
+    };
+    let weak = PyWeakrefReference::new(view.bind(py))?.unbind();
+    let mut views = owner.views.lock().unwrap();
+    if let Some(existing) = views.get(&id).and_then(|weak| weak.bind(py).upgrade()) {
+        return Ok(existing.unbind());
+    }
+    views.insert(id, weak);
+    Ok(view)
 }
 
 /// A DictConfig or ListConfig for a new config.
@@ -359,7 +430,10 @@ pub(crate) fn to_value_with(obj: &Bound<'_, PyAny>, objects: bool) -> PyResult<C
     } else if obj.is_instance_of::<PyBool>() {
         Ok(ConfigValue::Bool(obj.extract()?))
     } else if obj.is_instance_of::<PyInt>() {
-        Ok(ConfigValue::Int(obj.extract()?))
+        match obj.extract::<i64>() {
+            Ok(i) => Ok(ConfigValue::Int(i)),
+            Err(_) => Ok(ConfigValue::BigInt(Box::new(obj.extract()?))),
+        }
     } else if obj.is_instance_of::<PyFloat>() {
         Ok(ConfigValue::Float(obj.extract()?))
     } else if let Ok(text) = obj.cast::<PyString>() {
@@ -425,7 +499,10 @@ pub(crate) fn equals(
     id: NodeId,
     other: &Bound<'_, PyAny>,
 ) -> PyResult<bool> {
-    let Ok(other) = schema::to_input(other)
+    if other.is_none() {
+        return read(py, tree, |cfg| Ok(cfg.is_none(id)));
+    }
+    let Ok(other) = schema::to_input_with(other, true)
         .and_then(|input| Config::from_input(&TypeSpec::any(), &input).map_err(to_py_err))
     else {
         return Ok(false);
@@ -437,7 +514,7 @@ pub(crate) fn equals(
             other.to_container(other.root(), true, false),
         );
         Ok(match resolved {
-            (Ok(own), Ok(other)) => own == other,
+            (Ok(own), Ok(other)) => own == other || config_value_to_py(py, &own)?.bind(py).eq(config_value_to_py(py, &other)?)?,
             _ => written(cfg, id)? == written(&other, other.root())?,
         })
     })
@@ -512,6 +589,19 @@ fn add_all(m: &Bound<PyModule>) -> PyResult<()> {
 /// top level of the extension module.
 pub fn register(m: &Bound<PyModule>) -> PyResult<()> {
     let submodule = PyModule::new(m.py(), "omegaconf")?;
+    let py = m.py();
+    let base = py.get_type::<OmegaConfBaseException>();
+    base.setattr("full_key", py.None())?;
+    base.setattr("object_type", py.None())?;
+    for name in ["KeyError", "AttributeError", "IndexError", "TypeError"] {
+        let builtin = py.import("builtins")?.getattr(name)?;
+        let name = format!("Config{name}");
+        let attrs = PyDict::new(py);
+        attrs.set_item("__module__", "omegaconf.errors")?;
+        let class = py.get_type::<pyo3::types::PyType>().call1((&name, (&base, builtin), attrs))?;
+        schema::helper(py)?.setattr(&name, &class)?;
+        submodule.add(&name, class)?;
+    }
     add_all(&submodule)?;
     submodule.add_class::<PyConfigValue>()?;
     m.add_submodule(&submodule)?;

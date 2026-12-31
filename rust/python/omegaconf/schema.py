@@ -62,10 +62,7 @@ def hint(tp):
         inner = hint(rest[0])
         return inner if len(rest) == len(args) or inner == ("any",) else ("optional", inner)
     if origin in (list, tuple) or tp in (list, tuple):
-        if origin is tuple:
-            args = tuple(arg for arg in args if arg is not Ellipsis)
-            if len(set(args)) > 1:
-                return ("list", ("any",))
+        # OmegaConf 2.3 uses the first tuple argument as the ListConfig element type.
         return ("list", hint(args[0]) if args else ("any",))
     if origin is dict or tp is dict:
         return ("dict", hint(args[1]) if args else ("any",))
@@ -87,11 +84,17 @@ def hint(tp):
     raise ValueError(f"Unsupported value type: {tp}")
 
 
-def describe(cls):
+def describe(cls, objects):
     """The name of a class, the structured classes it derives from, whether its
     instances are frozen, and its fields as (name, hint) pairs."""
     bases = [base for base in cls.__mro__[1:] if is_structured(base)]
-    fields = [(name, hint(tp)) for name, tp in _field_types(cls)]
+    fields = []
+    for name, tp in _field_types(cls):
+        if tp is object:
+            if not objects:
+                raise ValueError("Unexpected type annotation: object")
+            tp = typing.Any
+        fields.append((name, hint(tp)))
     return cls.__name__, bases, _is_frozen(cls), fields
 
 

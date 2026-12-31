@@ -25,7 +25,7 @@ from lerna.core.override_parser.types import Override
 from lerna.core.plugins import Plugins
 from lerna.errors import ConfigCompositionException
 from lerna.experimental.callback import Callback
-from lerna.omegaconf import DictConfig, OmegaConf
+from lerna.omegaconf import BACKEND, DictConfig, OmegaConf
 from lerna.test_utils.test_utils import (
     TSweepRunner,
     TTaskRunner,
@@ -1510,7 +1510,8 @@ def test_app_with_error_exception_sanitized(tmpdir: Any, monkeypatch: Any) -> No
 
     ret = run_with_error(cmd)
     assert_multiline_regex_search(expected_regex, ret)
-    assert "in __setattr__" in ret
+    if BACKEND == "python":
+        assert "in __setattr__" in ret
     assert "omegaconf.errors.ConfigAttributeError: Key 'foo' is not in struct" in ret
     assert "full_key: foo" in ret
     assert re.search(r"object_type=dict" + suggestion_suffix, ret)
